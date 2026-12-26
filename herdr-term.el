@@ -311,8 +311,9 @@ directory when the current buffer is remote."
                 (or cwd (if (file-remote-p default-directory)
                             "~"
                           default-directory)))))
-         (pane (if (and (null connection) (herdr-hc-backend-p))
-                   (herdr-hc-workspace-create directory)
+         (pane (if (herdr-hc-connection-p connection)
+                   (herdr-hc-workspace-create directory
+                                              (plist-get connection :id))
                  (let* ((params (and directory (list :cwd directory)))
                         (result (if connection
                                     (let ((herdr-api-socket
@@ -353,7 +354,7 @@ program in a herdr pane, so moving herdr's focus would send the
 keyboard to the new pane and take it away from Emacs.  The window
 opened here takes what is typed instead."
   (let* ((pane (herdr-term--this-pane))
-         (new (if (and (null herdr-term--connection) (herdr-hc-backend-p))
+         (new (if (herdr-hc-connection-p herdr-term--connection)
                   (herdr-hc-pane-split pane direction)
                 (let* ((result (herdr-api-request "pane.split"
                                                   (list :target_pane_id pane
@@ -409,7 +410,7 @@ last tab, so this can take more than the pane named."
   (let ((pane (herdr-term--this-pane)))
     (unless (y-or-n-p (format "End herdr pane %s? " pane))
       (user-error "Pane %s left alone" pane))
-    (if (and (null herdr-term--connection) (herdr-hc-backend-p))
+    (if (herdr-hc-connection-p herdr-term--connection)
         (herdr-hc-pane-close pane)
       (herdr-api-request "pane.close" (list :pane_id pane)))
     (let ((window (selected-window)))
@@ -601,11 +602,25 @@ as resync and close, as opposed to keys that are forwarded to the pane."
   "Return the terminal buffer name for PANE through CONNECTION.
 Put the agent title first so buffer lists distinguish work at a
 glance, and retain PANE to keep equal titles unambiguous."
-  (let ((machine (plist-get connection :label)))
-    (if-let* ((agent (and (null connection) (herdr-session-agent pane)))
-              (title (herdr-session-agent-title agent)))
+  (let* ((machine (plist-get connection :label))
+         (hc-remote (and connection (plist-get connection :hc)))
+         (agent (cond
+                 ((null connection) (herdr-session-agent pane))
+                 (hc-remote
+                  (when-let* ((fn (plist-get connection :snapshot-function))
+                              (snap (funcall fn)))
+                    (seq-find (lambda (item)
+                                (equal (gethash "pane_id" item) pane))
+                              (append (gethash "agents" snap) nil)))))))
+    (if-let* ((title (and agent (herdr-session-agent-title agent))))
         (format "*herdr:%s [%s]*" title pane)
-      (format "*herdr:%s%s*" (if machine (concat machine ":") "") pane))))
+      (format "*herdr:%s%s*"
+              (if (and machine
+                       (not (and hc-remote
+                                 (string-prefix-p (concat machine "/") pane))))
+                  (concat machine ":")
+                "")
+              pane))))
 
 (defun herdr-term--rename-buffers ()
   "Update terminal buffer names from the current session titles."
@@ -670,8 +685,8 @@ herdr's authoritative ones."
             herdr-term--last-seq nil
             herdr-term--last-reconnect nil
             herdr-term--fail-count 0)
-      (when connection
-        (setq-local herdr-api-socket (plist-get connection :socket)))
+      (when-let* ((socket (plist-get connection :socket)))
+        (setq-local herdr-api-socket socket))
       (unless connection
         (herdr-term--update-directory buffer pane))
       (herdr-term--reset-term rows cols)
@@ -711,7 +726,7 @@ frame, so this doubles as the only resync the protocol offers."
           herdr-term--close-reason nil
           herdr-term--pane-gone nil
           herdr-term--last-reconnect (float-time))
-    (if (herdr-hc-backend-p)
+    (if (herdr-hc-connection-p herdr-term--connection)
         (herdr-hc-term-start-stream buffer)
       (herdr-term--start-stream-multiplexer buffer))))
 

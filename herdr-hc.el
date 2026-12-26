@@ -118,6 +118,18 @@ otherwise."
 (defvar herdr-hc--request-counter 0
   "Count of requests made, which makes each request identifier unique.")
 
+(defvar herdr-hc--machines nil
+  "Machine profile hash tables from the latest herdr-core snapshot.")
+
+(defvar herdr-hc--machine-snapshots (make-hash-table :test #'equal)
+  "Remote session snapshots keyed by machine name.")
+
+(defvar herdr-hc--machine-fingerprint nil
+  "Fingerprint of the remote machine states and snapshots last announced.")
+
+(defvar herdr-hc-machines-change-hook nil
+  "Hook run after herdr-core's remote machines or their snapshots change.")
+
 ;;; Discovery
 
 (defun herdr-hc--getenv (name)
@@ -159,6 +171,14 @@ used when its socket exists."
     (_ (and (null herdr-api-socket)
             (null (herdr-hc--getenv "HERDR_SOCKET_PATH"))
             (herdr-hc-available-p)))))
+
+(defun herdr-hc-connection-p (&optional connection)
+  "Return non-nil when CONNECTION, or the default back end, uses `hc'.
+An `hc' remote connection carries `:hc t'; a multiplexer SSH tunnel
+connection does not."
+  (if connection
+      (and (plist-get connection :hc) t)
+    (herdr-hc-backend-p)))
 
 ;;; Transport
 
@@ -442,8 +462,13 @@ Return the parsed reply, or signal `herdr-api-rejected' on error."
 ;;; Structural Actions
 
 (defun herdr-hc-panes ()
-  "Return every live pane node from a fresh herdr-core snapshot."
-  (gethash "panes" (herdr-hc-snapshot)))
+  "Return every live pane node across local and remote herdr-core machines."
+  (let* ((local (herdr-hc-snapshot))
+         (all (append (gethash "panes" local) nil)))
+    (maphash (lambda (_name snapshot)
+               (setq all (append all (gethash "panes" snapshot))))
+             herdr-hc--machine-snapshots)
+    all))
 
 (defun herdr-hc-pane (pane-id)
   "Return the fresh pane node for PANE-ID, or nil."
@@ -452,23 +477,33 @@ Return the parsed reply, or signal `herdr-api-rejected' on error."
 
 (defun herdr-hc-tabs (workspace-id)
   "Return every fresh tab node belonging to WORKSPACE-ID."
-  (seq-filter (lambda (tab)
-                (equal (gethash "workspace_id" tab) workspace-id))
-              (gethash "tabs" (herdr-hc-snapshot))))
+  (let* ((local (herdr-hc-snapshot))
+         (all (append (gethash "tabs" local) nil)))
+    (maphash (lambda (_name snapshot)
+               (setq all (append all (gethash "tabs" snapshot))))
+             herdr-hc--machine-snapshots)
+    (seq-filter (lambda (tab)
+                  (equal (gethash "workspace_id" tab) workspace-id))
+                all)))
 
-(defun herdr-hc-workspace-create (&optional directory)
+(defun herdr-hc-workspace-create (&optional directory machine)
   "Create a space or terminal in DIRECTORY and return its terminal address.
-Uses `herdr-app' when its socket exists, leaving window focus where it
-is; otherwise starts a shell directly through herdr-core."
+MACHINE, when non-nil, names the remote machine to create it on.  Uses
+`herdr-app' when its socket exists, leaving window focus where it is;
+otherwise starts a shell directly through herdr-core."
   (if (file-exists-p (herdr-hc-app-socket-path))
       (let ((args (make-hash-table :test #'equal)))
         (puthash "focus" :false args)
         (when directory
           (puthash "folder" directory args))
+        (when machine
+          (puthash "machine" machine args))
         (gethash "terminal" (herdr-hc-app-do "space.new" args)))
     (let ((params (make-hash-table :test #'equal)))
       (when directory
         (puthash "cwd" directory params))
+      (when machine
+        (puthash "on" machine params))
       (gethash "address" (herdr-hc-request "terminal.run" params)))))
 
 (defun herdr-hc-pane-split (pane direction)
@@ -636,10 +671,26 @@ tabs.  PANES are all its pane nodes."
                      (gethash "agent_status" pane)))
               panes))
 
-(defun herdr-hc--build-from-layout (terminals layout app-status)
-  "Return (WORKSPACES TABS PANES AGENTS) built from LAYOUT.
-TERMINALS is an address-keyed hash table of core terminals.  LAYOUT and
-APP-STATUS are herdr-app replies."
+(defun herdr-hc--terminal-machine (terminal)
+  "Return the remote machine name of TERMINAL, or nil when it is local.
+Remote addresses have the form \"MACHINE/t7\"."
+  (let ((address (gethash "address" terminal)))
+    (when (and (stringp address) (string-match "\\`\\([^/]+\\)/" address))
+      (match-string 1 address))))
+
+(defun herdr-hc--space-machine (space)
+  "Return the remote machine name of app SPACE, or nil when it is local."
+  (or (let ((machine (gethash "machine" space)))
+        (and (stringp machine) (not (string-empty-p machine)) machine))
+      (let ((id (gethash "id" space)))
+        (when (and (stringp id) (string-match "\\`\\([^/]+\\)/" id))
+          (match-string 1 id)))))
+
+(defun herdr-hc--build-from-spaces (terminals spaces app-status)
+  "Return (WORKSPACES TABS PANES AGENTS) built from SPACES and TERMINALS.
+TERMINALS is the list of core terminals for one machine.  SPACES is the
+list of herdr-app spaces for that machine.  APP-STATUS is the herdr-app
+status reply."
   (let* ((by-address (make-hash-table :test #'equal))
          (focused-space (and app-status (gethash "space" app-status)))
          (focused-tab (and app-status (gethash "tab" app-status)))
@@ -650,7 +701,7 @@ APP-STATUS are herdr-app replies."
          (seen (make-hash-table :test #'equal)))
     (dolist (terminal terminals)
       (puthash (gethash "address" terminal) terminal by-address))
-    (dolist (space (append (gethash "spaces" layout) nil))
+    (dolist (space spaces)
       (let* ((space-id (gethash "id" space))
              (space-tabs (append (gethash "tabs" space) nil))
              (active-tab (or (and (equal space-id focused-space) focused-tab)
@@ -788,26 +839,130 @@ Used when herdr-app is not running and for terminals it did not place."
                     (list (gethash "agent_status" tb)
                           (gethash "agent_status" pane)))
                    tb))))
-    (list (mapcar (lambda (id) (gethash id workspaces)) (nreverse order-w))
-          (mapcar (lambda (id) (gethash id tabs)) (nreverse order-t))
-          (nreverse panes)
-          (herdr-hc--agents-of (nreverse panes)))))
+    (let ((ordered-panes (nreverse panes)))
+      (list (mapcar (lambda (id) (gethash id workspaces)) (nreverse order-w))
+            (mapcar (lambda (id) (gethash id tabs)) (nreverse order-t))
+            ordered-panes
+            (herdr-hc--agents-of ordered-panes)))))
 
-(defun herdr-hc--snapshot-from-list (listed)
-  "Return a snapshot hash table built from a `terminal.list' LISTED."
-  (let* ((terminals (append (gethash "terminals" listed) nil))
-         (layout (herdr-hc-app-ls))
-         (app-status (and layout (herdr-hc-app-status)))
-         (built (if layout
-                    (herdr-hc--build-from-layout terminals layout app-status)
-                  (herdr-hc--build-from-labels terminals nil)))
-         (snapshot (make-hash-table :test #'equal)))
+(defun herdr-hc--make-snapshot (built version)
+  "Pack BUILT (WORKSPACES TABS PANES AGENTS) and VERSION into a snapshot."
+  (let ((snapshot (make-hash-table :test #'equal)))
     (puthash "workspaces" (nth 0 built) snapshot)
     (puthash "tabs" (nth 1 built) snapshot)
     (puthash "panes" (nth 2 built) snapshot)
     (puthash "agents" (nth 3 built) snapshot)
-    (puthash "protocol" (herdr-hc--core-version) snapshot)
+    (puthash "protocol" version snapshot)
     snapshot))
+
+(defun herdr-hc--remote-fingerprint (profiles snapshots)
+  "Return a comparable value covering remote PROFILES and SNAPSHOTS."
+  (mapcar
+   (lambda (profile)
+     (let* ((id (gethash "id" profile))
+            (snap (gethash id snapshots)))
+       (list id
+             (gethash "state" profile)
+             (and snap
+                  (list
+                   (mapcar (lambda (w)
+                             (list (gethash "workspace_id" w)
+                                   (gethash "label" w)
+                                   (gethash "agent_status" w)
+                                   (gethash "focused" w)))
+                           (gethash "workspaces" snap))
+                   (mapcar (lambda (tab)
+                             (list (gethash "tab_id" tab)
+                                   (gethash "label" tab)
+                                   (gethash "agent_status" tab)
+                                   (gethash "focused" tab)))
+                           (gethash "tabs" snap))
+                   (mapcar (lambda (a)
+                             (list (gethash "pane_id" a)
+                                   (gethash "agent" a)
+                                   (gethash "agent_status" a)
+                                   (gethash "title" a)
+                                   (gethash "focused" a)))
+                           (gethash "agents" snap))
+                   (mapcar (lambda (p)
+                             (list (gethash "pane_id" p)
+                                   (gethash "agent_status" p)
+                                   (gethash "focused" p)
+                                   (gethash "cwd" p)))
+                           (gethash "panes" snap)))))))
+   profiles))
+
+(defun herdr-hc--snapshot-from-list (listed)
+  "Return the local snapshot hash table built from `terminal.list' LISTED.
+Remote machines' terminals and spaces are partitioned into per-machine
+snapshots stored in `herdr-hc--machine-snapshots', and
+`herdr-hc-machines-change-hook' is run when remote state changes."
+  (let* ((terminals (append (gethash "terminals" listed) nil))
+         (listed-machines (append (gethash "machines" listed) nil))
+         (layout (herdr-hc-app-ls))
+         (app-status (and layout (herdr-hc-app-status)))
+         (version (herdr-hc--core-version))
+         (terms-by-machine (make-hash-table :test #'equal))
+         (spaces-by-machine (make-hash-table :test #'equal))
+         (seen-machines (make-hash-table :test #'equal))
+         (profiles nil)
+         (remote-snapshots (make-hash-table :test #'equal)))
+    (dolist (terminal terminals)
+      (let ((machine (herdr-hc--terminal-machine terminal)))
+        (puthash machine
+                 (append (gethash machine terms-by-machine) (list terminal))
+                 terms-by-machine)))
+    (when layout
+      (dolist (space (append (gethash "spaces" layout) nil))
+        (let ((machine (herdr-hc--space-machine space)))
+          (puthash machine
+                   (append (gethash machine spaces-by-machine) (list space))
+                   spaces-by-machine))))
+    (dolist (machine listed-machines)
+      (unless (gethash "temporary" machine)
+        (let* ((profile (herdr-hc--machine-profile machine))
+               (id (gethash "id" profile)))
+          (unless (gethash id seen-machines)
+            (puthash id t seen-machines)
+            (push profile profiles)))))
+    ;; Include any remote machine referenced by terminals or spaces even if
+    ;; `machines' omitted it (such as a fixture without a machines array).
+    (dolist (table (list terms-by-machine spaces-by-machine))
+      (maphash (lambda (machine _items)
+                 (when (and machine (not (gethash machine seen-machines)))
+                   (puthash machine t seen-machines)
+                   (let ((profile (make-hash-table :test #'equal)))
+                     (puthash "id" machine profile)
+                     (puthash "label" machine profile)
+                     (puthash "enabled" t profile)
+                     (puthash "state" "connected" profile)
+                     (push profile profiles))))
+               table))
+    (setq profiles (nreverse profiles))
+    (dolist (profile profiles)
+      (let* ((machine (gethash "id" profile))
+             (m-terms (gethash machine terms-by-machine))
+             (m-spaces (gethash machine spaces-by-machine))
+             (built (if layout
+                        (herdr-hc--build-from-spaces m-terms m-spaces app-status)
+                      (herdr-hc--build-from-labels m-terms nil))))
+        (puthash machine (herdr-hc--make-snapshot built version)
+                 remote-snapshots)))
+    (let* ((local-terms (gethash nil terms-by-machine))
+           (local-spaces (gethash nil spaces-by-machine))
+           (local-built (if layout
+                            (herdr-hc--build-from-spaces
+                             local-terms local-spaces app-status)
+                          (herdr-hc--build-from-labels local-terms nil)))
+           (local-snapshot (herdr-hc--make-snapshot local-built version))
+           (fingerprint (herdr-hc--remote-fingerprint
+                         profiles remote-snapshots)))
+      (setq herdr-hc--machines profiles
+            herdr-hc--machine-snapshots remote-snapshots)
+      (unless (equal fingerprint herdr-hc--machine-fingerprint)
+        (setq herdr-hc--machine-fingerprint fingerprint)
+        (run-hooks 'herdr-hc-machines-change-hook))
+      local-snapshot)))
 
 (defun herdr-hc-snapshot ()
   "Return a herdr-session snapshot built from herdr-core and herdr-app."
@@ -928,24 +1083,35 @@ ON-ERROR with a condition and the process.  Return the process."
 
 ;;; Machines
 
+(defun herdr-hc--machine-profile (machine)
+  "Return a machine profile hash table built from herdr-core MACHINE.
+Uses the machine's name as its identifier so it matches remote terminal
+addresses (`MACHINE/t7') and herdr-app spaces."
+  (let* ((name (or (gethash "name" machine) (gethash "id" machine)))
+         (profile (make-hash-table :test #'equal)))
+    (puthash "id" name profile)
+    (puthash "label" name profile)
+    (puthash "enabled" t profile)
+    (puthash "state" (gethash "state" machine) profile)
+    (puthash "target" (gethash "target" machine) profile)
+    (puthash "session" (gethash "session" machine) profile)
+    profile))
+
 (defun herdr-hc-machines ()
   "Return the machines herdr-core knows, as machine profile hash tables.
 Each has the keys `herdr-machines--profiles' reads from the herdr CLI:
 `id', `label' and `enabled'."
-  (let ((result (ignore-errors (herdr-hc-request "machine.list"))))
-    (mapcar
-     (lambda (machine)
-       (let ((profile (make-hash-table :test #'equal)))
-         (puthash "id" (gethash "id" machine) profile)
-         (puthash "label" (or (gethash "name" machine)
-                              (gethash "id" machine))
-                  profile)
-         (puthash "enabled" t profile)
-         (puthash "state" (gethash "state" machine) profile)
-         (puthash "target" (gethash "target" machine) profile)
-         (puthash "session" (gethash "session" machine) profile)
-         profile))
-     (append (and result (gethash "machines" result)) nil))))
+  (or herdr-hc--machines
+      (let ((result (ignore-errors (herdr-hc-request "machine.list"))))
+        (delq nil
+              (mapcar (lambda (machine)
+                        (unless (gethash "temporary" machine)
+                          (herdr-hc--machine-profile machine)))
+                      (append (and result (gethash "machines" result)) nil))))))
+
+(defun herdr-hc-machine-snapshots ()
+  "Return the remote machine snapshots hash table, keyed by machine name."
+  herdr-hc--machine-snapshots)
 
 ;;; Framed Terminal Stream
 

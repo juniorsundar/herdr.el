@@ -31,6 +31,7 @@
 (require 'json)
 
 (require 'herdr-hc)
+(require 'herdr-machines)
 (require 'herdr-term)
 
 ;;; Fixtures
@@ -223,6 +224,81 @@ HANDLER is called with (CLIENT LINE) for each complete line received."
         (should (equal (gethash "agent_status" ws) "done"))
         (should (equal (gethash "tab_id" tab) "tb9"))
         (should (eql (gethash "number" tab) 2))))))
+
+(ert-deftest herdr-hc-snapshot:partitions-remote-machines ()
+  "Remote spaces and terminals go under their own machines, not local."
+  (let* ((herdr-backend 'hc)
+         (herdr-hc--machines nil)
+         (herdr-hc--machine-snapshots (make-hash-table :test #'equal))
+         (herdr-hc--machine-fingerprint nil)
+         (herdr-machines--profiles nil)
+         (herdr-machines--statuses (make-hash-table :test #'equal))
+         (herdr-machines--snapshots (make-hash-table :test #'equal))
+         (listed
+          (herdr-hc-tests--json
+           (list :machines
+                 (vector
+                  (list :id "uuid-1" :name "office" :state "connected")
+                  (list :id "uuid-2" :name "sandbox" :state "connected"
+                        :temporary t))
+                 :terminals
+                 (vector
+                  (list :address "t1" :cwd "/local" :title "Local"
+                        :created_ms 1700000000000
+                        :status (list :app "pi" :state "idle"))
+                  (list :address "office/t2" :cwd "/remote" :title "Remote"
+                        :created_ms 1700000001000
+                        :status (list :app "pi" :state "done"))))))
+         (layout
+          (herdr-hc-tests--json
+           (list :spaces
+                 (vector
+                  (list :id "sp-local" :name "local-proj" :machine :null
+                        :active t
+                        :tabs
+                        (vector
+                         (list :id "tb-local" :name "1" :active t
+                               :terminals
+                               (vector (list :terminal "t1" :pane "p1"
+                                             :sub_agents [])))))
+                  (list :id "office/sp-rem" :name "remote-proj"
+                        :machine "office" :active :false
+                        :tabs
+                        (vector
+                         (list :id "office/tb-rem" :name "1" :active t
+                               :terminals
+                               (vector (list :terminal "office/t2"
+                                             :pane "office/p2"
+                                             :sub_agents []))))))))))
+    (cl-letf (((symbol-function 'herdr-hc-app-ls) (lambda () layout))
+              ((symbol-function 'herdr-hc-app-status) (lambda () nil))
+              ((symbol-function 'herdr-hc--core-version) (lambda () "0.1.23")))
+      (let* ((local (herdr-hc--snapshot-from-list listed))
+             (office (gethash "office" herdr-machines--snapshots)))
+        ;; Local snapshot only contains local spaces and panes.
+        (should (equal (mapcar (lambda (w) (gethash "workspace_id" w))
+                               (gethash "workspaces" local))
+                       '("sp-local")))
+        (should (equal (mapcar (lambda (p) (gethash "pane_id" p))
+                               (gethash "panes" local))
+                       '("t1")))
+        ;; Temporary machines are skipped; office got its own snapshot.
+        (should (equal (mapcar (lambda (m) (gethash "id" m))
+                               herdr-machines--profiles)
+                       '("office")))
+        (should (hash-table-p office))
+        (should (equal (mapcar (lambda (w) (gethash "workspace_id" w))
+                               (gethash "workspaces" office))
+                       '("office/sp-rem")))
+        (should (equal (mapcar (lambda (p) (gethash "pane_id" p))
+                               (gethash "panes" office))
+                       '("office/t2")))
+        ;; Remote hc connection uses local core rather than SSH tunnels.
+        (let ((conn (herdr-machines-connection
+                     (list :id "office" :label "office" :status 'online))))
+          (should (plist-get conn :hc))
+          (should (null (plist-get conn :socket)))
+          (should (eq (funcall (plist-get conn :snapshot-function)) office)))))))
 
 ;;; Events
 

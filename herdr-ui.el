@@ -400,14 +400,23 @@ Each tab of the pane's workspace appears, the pane's own marked, and
 clicking one shows a terminal for it."
   (when-let* ((pane-id (bound-and-true-p herdr-term--pane))
               (pane (herdr-ui--pane-node pane-id))
-              (tabs (if (bound-and-true-p herdr-term--connection)
-                        (gethash "tabs"
-                                 (herdr-api-request
-                                  "tab.list"
-                                  (list :workspace_id
-                                        (gethash "workspace_id" pane))))
-                      (herdr-session-tabs
-                       (gethash "workspace_id" pane)))))
+              (conn (bound-and-true-p herdr-term--connection))
+              (workspace-id (gethash "workspace_id" pane))
+              (tabs (cond
+                     ((and conn (plist-get conn :hc))
+                      (let* ((fn (plist-get conn :snapshot-function))
+                             (snap (and fn (funcall fn))))
+                        (seq-filter
+                         (lambda (tab)
+                           (equal (gethash "workspace_id" tab) workspace-id))
+                         (append (and snap (gethash "tabs" snap)) nil))))
+                     (conn
+                      (gethash "tabs"
+                               (herdr-api-request
+                                "tab.list"
+                                (list :workspace_id workspace-id))))
+                     (t
+                      (herdr-session-tabs workspace-id)))))
     (mapconcat (lambda (tab) (herdr-ui--tab-string tab pane))
                tabs " ")))
 
@@ -451,15 +460,23 @@ not, for the reason `herdr-ui--pane-node' gives.  Stepping onto a tab
 made a keystroke ago reaches this before any event has refreshed the
 tree, and reading the tree alone refused to open the tab it had just
 been asked for."
-  (or (and (not (bound-and-true-p herdr-term--connection))
-           (gethash "pane_id" (or (car (herdr-session-panes tab))
-                                  (make-hash-table :size 1))))
-      (car (herdr-ui--panes tab))))
+  (let ((conn (bound-and-true-p herdr-term--connection)))
+    (or (cond
+         ((null conn)
+          (gethash "pane_id" (or (car (herdr-session-panes tab))
+                                 (make-hash-table :size 1))))
+         ((plist-get conn :hc)
+          (when-let* ((fn (plist-get conn :snapshot-function))
+                      (snap (funcall fn))
+                      (pane (seq-find (lambda (item)
+                                        (equal (gethash "tab_id" item) tab))
+                                      (append (gethash "panes" snap) nil))))
+            (gethash "pane_id" pane))))
+        (car (herdr-ui--panes tab)))))
 
 (defun herdr-ui--panes (tab)
   "Return the identifiers of TAB's panes, as herdr reports them now."
-  (let ((panes (if (and (not (bound-and-true-p herdr-term--connection))
-                        (herdr-hc-backend-p))
+  (let ((panes (if (herdr-hc-connection-p (bound-and-true-p herdr-term--connection))
                    (herdr-hc-panes)
                  (gethash "panes" (herdr-api-request "pane.list")))))
     (delq nil
@@ -595,12 +612,18 @@ does not.  The tree is refreshed from an event a moment after the
 change that raised it, so a pane made a keystroke ago is not in it yet,
 and a command that read the tree alone would refuse to act on the very
 pane it was just given."
-  (or (and (not (bound-and-true-p herdr-term--connection))
-           (herdr-session-pane pane))
-      (if (and (not (bound-and-true-p herdr-term--connection))
-               (herdr-hc-backend-p))
-          (herdr-hc-pane pane)
-        (gethash "pane" (herdr-api-request "pane.get" (list :pane_id pane))))))
+  (let ((conn (bound-and-true-p herdr-term--connection)))
+    (or (cond
+         ((null conn) (herdr-session-pane pane))
+         ((plist-get conn :hc)
+          (when-let* ((fn (plist-get conn :snapshot-function))
+                      (snap (funcall fn)))
+            (seq-find (lambda (item) (equal (gethash "pane_id" item) pane))
+                      (append (gethash "panes" snap) nil)))))
+        (if (herdr-hc-connection-p conn)
+            (herdr-hc-pane pane)
+          (gethash "pane"
+                   (herdr-api-request "pane.get" (list :pane_id pane)))))))
 
 (defun herdr-ui--this-node ()
   "Return what herdr knows about the pane this buffer mirrors.
@@ -626,8 +649,7 @@ it.  The new pane runs a shell in the workspace's own directory."
   (interactive (list (when current-prefix-arg
                        (read-string "New tab label: "))))
   (let* ((pane
-          (if (and (not (bound-and-true-p herdr-term--connection))
-                   (herdr-hc-backend-p))
+          (if (herdr-hc-connection-p (bound-and-true-p herdr-term--connection))
               (herdr-hc-tab-create (herdr-ui--this-workspace) label)
             (let* ((result (herdr-api-request
                             "tab.create"
@@ -659,8 +681,7 @@ workspace along with its last tab."
     (let ((panes (herdr-ui--panes tab))
           (connection-id (plist-get (bound-and-true-p herdr-term--connection)
                                     :id)))
-      (if (and (not (bound-and-true-p herdr-term--connection))
-               (herdr-hc-backend-p))
+      (if (herdr-hc-connection-p (bound-and-true-p herdr-term--connection))
           (herdr-hc-tab-close tab)
         (herdr-api-request "tab.close" (list :tab_id tab)))
       ;; A stream whose pane has gone takes its buffer down on its own,
@@ -686,8 +707,7 @@ workspace along with its last tab."
 The name replaces the number on the tab line, here and in herdr's own
 window."
   (interactive (list (read-string "Rename tab to: ")))
-  (if (and (not (bound-and-true-p herdr-term--connection))
-           (herdr-hc-backend-p))
+  (if (herdr-hc-connection-p (bound-and-true-p herdr-term--connection))
       (herdr-hc-tab-rename (herdr-ui--this-tab) label)
     (herdr-api-request "tab.rename"
                        (list :tab_id (herdr-ui--this-tab) :label label))))
@@ -722,8 +742,7 @@ Asked of herdr rather than read from the session tree, for the reason
 `herdr-ui--pane-node' gives: a tab made a keystroke ago is not in the
 tree yet, and a walk that read it would step straight past the tab it
 was just asked to make."
-  (let ((tabs (if (and (not (bound-and-true-p herdr-term--connection))
-                       (herdr-hc-backend-p))
+  (let ((tabs (if (herdr-hc-connection-p (bound-and-true-p herdr-term--connection))
                   (herdr-hc-tabs workspace)
                 (gethash "tabs" (herdr-api-request
                                  "tab.list"

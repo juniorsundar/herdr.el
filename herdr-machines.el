@@ -124,17 +124,31 @@ like the saved machines listed beside it.  A string is used as it is."
       (herdr-machines--probe-if-due profile))))
 
 (defun herdr-machines--refresh-hc ()
-  "Read machine profiles from herdr-core, which owns the machines."
+  "Read machine profiles and remote snapshots from herdr-core."
   (let ((profiles (herdr-hc-machines))
-        (statuses (make-hash-table :test #'equal)))
+        (statuses (make-hash-table :test #'equal))
+        (snapshots (make-hash-table :test #'equal))
+        (hc-snapshots (herdr-hc-machine-snapshots)))
     (dolist (profile profiles)
-      (puthash (gethash "id" profile)
-               (if (equal (gethash "state" profile) "connected")
-                   'online
-                 'reconnecting)
-               statuses))
+      (let ((id (gethash "id" profile)))
+        (puthash id
+                 (if (equal (gethash "state" profile) "connected")
+                     'online
+                   'reconnecting)
+                 statuses)
+        (when-let* ((snapshot (gethash id hc-snapshots)))
+          (puthash id snapshot snapshots))))
     (setq herdr-machines--profiles profiles
-          herdr-machines--statuses statuses)))
+          herdr-machines--statuses statuses
+          herdr-machines--snapshots snapshots)))
+
+(defun herdr-machines--sync-hc ()
+  "Install updated herdr-core remote snapshots and notify panels."
+  (when (herdr-hc-backend-p)
+    (herdr-machines--refresh-hc)
+    (run-hooks 'herdr-machines-change-hook)))
+
+(add-hook 'herdr-hc-machines-change-hook #'herdr-machines--sync-hc)
 
 ;;; Profiles
 
@@ -534,24 +548,30 @@ order, such as `herdr-machines-attention-first'."
     (unless (equal id "local")
       (unless (eq (plist-get machine :status) 'online)
         (user-error "Herdr server %s is offline" (plist-get machine :label)))
-      (let* ((profile (seq-find (lambda (item)
-                                  (equal id (gethash "id" item)))
-                                herdr-machines--profiles))
-             (target (and profile (gethash "target" profile)))
-             (session (and profile (gethash "session" profile)))
-             (socket (herdr-machines--ensure-tunnel id target)))
-        (list :id id
-              :label (plist-get machine :label)
-              :socket socket
-              :snapshot-function
-              (lambda () (gethash id herdr-machines--snapshots))
-              :stream-command
-              (list herdr-machines-ssh-executable "-o" "BatchMode=yes"
-                    target
-                    (format "%s --session %s"
-                            (shell-quote-argument
-                             (gethash id herdr-machines--remote-executables))
-                            (shell-quote-argument session))))))))
+      (if (herdr-hc-backend-p)
+          (list :id id
+                :label (plist-get machine :label)
+                :hc t
+                :snapshot-function
+                (lambda () (gethash id herdr-machines--snapshots)))
+        (let* ((profile (seq-find (lambda (item)
+                                    (equal id (gethash "id" item)))
+                                  herdr-machines--profiles))
+               (target (and profile (gethash "target" profile)))
+               (session (and profile (gethash "session" profile)))
+               (socket (herdr-machines--ensure-tunnel id target)))
+          (list :id id
+                :label (plist-get machine :label)
+                :socket socket
+                :snapshot-function
+                (lambda () (gethash id herdr-machines--snapshots))
+                :stream-command
+                (list herdr-machines-ssh-executable "-o" "BatchMode=yes"
+                      target
+                      (format "%s --session %s"
+                              (shell-quote-argument
+                               (gethash id herdr-machines--remote-executables))
+                              (shell-quote-argument session)))))))))
 
 (defun herdr-machines--ensure-tunnel (id target)
   "Return a local socket forwarding to machine ID at TARGET."
