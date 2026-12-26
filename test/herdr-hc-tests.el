@@ -300,6 +300,45 @@ HANDLER is called with (CLIENT LINE) for each complete line received."
           (should (null (plist-get conn :socket)))
           (should (eq (funcall (plist-get conn :snapshot-function)) office)))))))
 
+(ert-deftest herdr-hc-snapshot:preserves-parent-pane-hierarchy ()
+  "Sub-agents and nested grandchildren record `parent_pane_id' in their parent's tab."
+  (let* ((listed
+          (herdr-hc-tests--json
+           (list :terminals
+                 (vector
+                  (list :address "t1" :cwd "/proj" :title "Parent"
+                        :created_ms 1700000000000
+                        :status (list :app "pi" :state "done"))
+                  (list :address "t2" :cwd "/proj" :title "Child"
+                        :parent "t1" :created_ms 1700000001000
+                        :status (list :app "pi" :state "working"))
+                  (list :address "t3" :cwd "/proj" :title "Grandchild"
+                        :parent "t2" :created_ms 1700000002000
+                        :status (list :app "pi" :state "working"))))))
+         (layout
+          (herdr-hc-tests--json
+           (list :spaces
+                 (vector
+                  (list :id "sp1" :name "proj" :active t
+                        :tabs
+                        (vector
+                         (list :id "tb1" :name "1" :active t
+                               :terminals
+                               (vector (list :terminal "t1" :pane "p1"
+                                             :sub_agents (vector "t2")))))))))))
+    (cl-letf (((symbol-function 'herdr-hc-app-ls) (lambda () layout))
+              ((symbol-function 'herdr-hc-app-status) (lambda () nil))
+              ((symbol-function 'herdr-hc--core-version) (lambda () "0.1.23")))
+      (let* ((snap (herdr-hc--snapshot-from-list listed))
+             (panes (gethash "panes" snap))
+             (p2 (seq-find (lambda (p) (equal (gethash "pane_id" p) "t2")) panes))
+             (p3 (seq-find (lambda (p) (equal (gethash "pane_id" p) "t3")) panes)))
+        (should (eql (length (gethash "workspaces" snap)) 1))
+        (should (equal (gethash "parent_pane_id" p2) "t1"))
+        (should (equal (gethash "parent_pane_id" p3) "t2"))
+        (should (equal (gethash "workspace_id" p3) "sp1"))
+        (should (equal (gethash "tab_id" p3) "tb1"))))))
+
 ;;; Events
 
 (ert-deftest herdr-hc-subscribe:delivers-only-events ()

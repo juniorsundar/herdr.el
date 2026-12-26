@@ -169,24 +169,42 @@ pressing RET on the row would."
         (let ((rows (herdr-machines-rows #'herdr-agents--sorted
                                          #'herdr-agents--entry)))
           (if rows
-              (herdr-panel-insert-items rows #'herdr-agents--insert)
+              (herdr-panel-insert-items (herdr-agents--group-rows rows)
+                                        #'herdr-agents--insert)
             (insert (propertize "  no agents detected\n"
                                 'face 'herdr-panel-unknown))))))
     (herdr-panel-settle-point)))
 
 ;;; Rendering
 
+(defun herdr-agents--tree ()
+  "Return the visible agents as `(AGENT . CONNECTORS)' tree entries.
+Top-level agents appear oldest first; child agents follow immediately
+beneath their parent, oldest first.  Kinds in
+`herdr-agents-hidden-kinds' are left out."
+  (herdr-session-tree-entries
+   (herdr-session-oldest-first
+    (seq-remove (lambda (agent)
+                  (member (gethash "agent" agent)
+                          herdr-agents-hidden-kinds))
+                (herdr-session-agents)))
+   (herdr-session-panes)))
+
 (defun herdr-agents--sorted ()
   "Return the agents to list from the current tree, the oldest first.
 The agent driving the others started first, so it leads, and the order
-matches the Spaces panel's.  Status shows in each row's mark rather
-than in its place, which would move rows as agents change state.
-Kinds in `herdr-agents-hidden-kinds' are left out."
-  (herdr-session-oldest-first
-   (seq-remove (lambda (agent)
-                 (member (gethash "agent" agent)
-                         herdr-agents-hidden-kinds))
-               (herdr-session-agents))))
+matches the Spaces panel's.  Child agents follow immediately beneath
+their parent.  Status shows in each row's mark rather than in its
+place, which would move rows as agents change state.  Kinds in
+`herdr-agents-hidden-kinds' are left out."
+  (mapcar #'car (herdr-agents--tree)))
+
+(defun herdr-agents--connectors (agent)
+  "Return tree connectors for AGENT in the current session tree, or nil."
+  (let ((pane (gethash "pane_id" agent)))
+    (cdr (seq-find (lambda (item)
+                     (equal (gethash "pane_id" (car item)) pane))
+                   (herdr-agents--tree)))))
 
 (defun herdr-agents--entry (agent current)
   "Return the row for AGENT, emphasised against the CURRENT pane.
@@ -194,12 +212,45 @@ One line: the status mark, the kind as its glyph, and what the agent
 is working on.  The task is what tells two agents apart, and it changes
 while the workspace they sit in does not, so the row spends its width
 on that and leaves the workspace to the Spaces panel."
-  (list :status (herdr-session-status agent)
-        :emphasis (herdr-panel-emphasis (gethash "pane_id" agent) current)
-        :id (gethash "pane_id" agent)
-        :label (herdr-agents--name agent)))
+  (let ((connectors (herdr-agents--connectors agent)))
+    (append
+     (list :status (herdr-session-status agent)
+           :emphasis (herdr-panel-emphasis (gethash "pane_id" agent) current)
+           :id (gethash "pane_id" agent)
+           :label (herdr-agents--name agent))
+     (when connectors
+       (list :indent (herdr-panel-tree-indent " " connectors)
+             :child t)))))
 
-(defun herdr-agents--insert (row)
+(defun herdr-agents--group-rows (rows)
+  "Group each top-level row in ROWS with its immediately following children.
+A top-level row with no children stays as its bare (TARGET . ENTRY)
+pair; one with children becomes `(:group PARENT CHILD ...)' so
+`herdr-panel-insert-items' puts no blank lines between a parent and
+its child agents."
+  (let ((items nil)
+        (rest rows))
+    (while rest
+      (let ((head (car rest))
+            (children nil))
+        (setq rest (cdr rest))
+        (while (and rest (plist-get (cdr (car rest)) :child))
+          (push (car rest) children)
+          (setq rest (cdr rest)))
+        (push (if children
+                  (cons :group (cons head (nreverse children)))
+                head)
+              items)))
+    (nreverse items)))
+
+(defun herdr-agents--insert (item)
+  "Insert ITEM, either a (TARGET . ENTRY) row or a `:group' of rows."
+  (if (eq (car item) :group)
+      (dolist (row (cdr item))
+        (herdr-agents--insert-row row))
+    (herdr-agents--insert-row item)))
+
+(defun herdr-agents--insert-row (row)
   "Insert ROW, a (TARGET . ENTRY) pair from `herdr-machines-rows'."
   (magit-insert-section (herdr-agent (car row))
     (herdr-panel-insert-entry (cdr row))))

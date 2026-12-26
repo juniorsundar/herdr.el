@@ -46,6 +46,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'json)
 (require 'seq)
 (require 'subr-x)
@@ -274,6 +275,7 @@ churn of revisions and scroll positions does not count as a change."
                 (herdr-session-tabs))
         (mapcar (lambda (agent)
                   (list (gethash "pane_id" agent)
+                        (gethash "parent_pane_id" agent)
                         (gethash "agent" agent)
                         (herdr-session-status agent)
                         (herdr-session-agent-title agent)
@@ -281,6 +283,7 @@ churn of revisions and scroll positions does not count as a change."
                 (herdr-session-agents))
         (mapcar (lambda (pane)
                   (list (gethash "pane_id" pane)
+                        (gethash "parent_pane_id" pane)
                         (herdr-session-status pane)
                         (gethash "focused" pane)
                         (gethash "cwd" pane)))
@@ -676,6 +679,81 @@ list does not shuffle between redraws."
                              (or (null (car second))
                                  (< (car first) (car second)))))
                       aged))))
+
+(defun herdr-session--tree-ancestor (id node-set parent-map)
+  "Return the nearest ancestor of ID present in NODE-SET, or nil.
+PARENT-MAP maps pane identifiers to their `parent_pane_id'."
+  (let ((cursor (gethash id parent-map))
+        (visited (make-hash-table :test #'equal))
+        (found nil))
+    (puthash id t visited)
+    (while (and cursor (not found))
+      (cond
+       ((gethash cursor visited) (setq cursor nil))
+       ((gethash cursor node-set) (setq found cursor))
+       (t
+        (puthash cursor t visited)
+        (setq cursor (gethash cursor parent-map)))))
+    found))
+
+(defun herdr-session-tree-entries (nodes &optional all-nodes)
+  "Arrange NODES in parent-child depth-first order.
+Return a list of (NODE . CONNECTORS) pairs, where CONNECTORS is nil
+for root nodes and a list of booleans for descendants, one per level
+from outermost child to NODE, non-nil when that level is the last
+sibling under its parent.
+
+Sibling order preserves the order of NODES.  ALL-NODES, when non-nil,
+is searched for intermediate parents (such as a shell pane between a
+parent agent and its sub-agent) so grandchildren stay nested under
+their ancestor."
+  (let ((node-set (make-hash-table :test #'equal))
+        (parent-map (make-hash-table :test #'equal))
+        (children-map (make-hash-table :test #'equal))
+        (roots nil)
+        (placed (make-hash-table :test #'equal))
+        (result nil))
+    (dolist (node all-nodes)
+      (when-let* ((id (gethash "pane_id" node))
+                  (parent (gethash "parent_pane_id" node)))
+        (puthash id parent parent-map)))
+    (dolist (node nodes)
+      (when-let* ((id (gethash "pane_id" node)))
+        (puthash id t node-set)
+        (when-let* ((parent (gethash "parent_pane_id" node)))
+          (puthash id parent parent-map))))
+    (dolist (node nodes)
+      (let* ((id (gethash "pane_id" node))
+             (parent (and id (herdr-session--tree-ancestor
+                              id node-set parent-map))))
+        (if parent
+            (puthash parent
+                     (append (gethash parent children-map) (list node))
+                     children-map)
+          (push node roots))))
+    (setq roots (nreverse roots))
+    (cl-labels ((walk (node connectors)
+                  (let ((id (gethash "pane_id" node)))
+                    (unless (and id (gethash id placed))
+                      (when id (puthash id t placed))
+                      (push (cons node connectors) result)
+                      (let ((kids (and id (gethash id children-map))))
+                        (while kids
+                          (let ((kid (car kids))
+                                (last-p (null (cdr kids))))
+                            (walk kid (append connectors (list last-p))))
+                          (setq kids (cdr kids))))))))
+      (dolist (root roots)
+        (walk root nil))
+      ;; Append any remaining nodes (such as a parent cycle) as roots.
+      (dolist (node nodes)
+        (walk node nil)))
+    (nreverse result)))
+
+(defun herdr-session-tree-order (nodes &optional all-nodes)
+  "Return NODES ordered depth-first with children beneath their parents.
+ALL-NODES is passed to `herdr-session-tree-entries'."
+  (mapcar #'car (herdr-session-tree-entries nodes all-nodes)))
 
 (defun herdr-session--workspace-age (workspace)
   "Return the age of WORKSPACE's oldest pane, or nil."

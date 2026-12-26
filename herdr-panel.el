@@ -521,6 +521,23 @@ already reach it and are returned as they are."
                 `(space :align-to ,(+ (length indent)
                                       herdr-panel-mark-width 1)))))
 
+(defun herdr-panel-tree-indent (base connectors)
+  "Return an indent string from BASE and tree CONNECTORS.
+CONNECTORS is nil for a root row, or a list of booleans from
+`herdr-session-tree-entries' where each element is non-nil when that
+ancestor level was the last child of its parent."
+  (if (null connectors)
+      base
+    (let ((parts nil)
+          (rest connectors))
+      (while (cdr rest)
+        (push (if (car rest) "  " "│ ") parts)
+        (setq rest (cdr rest)))
+      (push (if (car rest) "└ " "├ ") parts)
+      (concat base
+              (herdr-panel-text (apply #'concat (nreverse parts))
+                                'herdr-panel-detail)))))
+
 (defun herdr-panel-entry-line (spec)
   "Return SPEC drawn as one line, with completion fields recorded.
 Drawn by `herdr-panel-insert-entry' and then folded onto one line,

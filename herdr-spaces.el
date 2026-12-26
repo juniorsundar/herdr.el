@@ -477,8 +477,12 @@ the row's."
           ;; row repeating it under its own name would double every line of
           ;; a column that is mostly workspaces of one.
           (when (cdr panes)
-            (dolist (child panes)
-              (herdr-spaces--insert-pane child pane (concat indent "  "))))
+            (let ((pane-indent (concat indent "  ")))
+              (dolist (item (herdr-session-tree-entries
+                             panes (herdr-session-panes)))
+                (herdr-spaces--insert-pane
+                 (car item) pane
+                 (herdr-panel-tree-indent pane-indent (cdr item))))))
           (when selected
             (herdr-panel--add-face children-start (point)
                                    'herdr-spaces-current-workspace 'beneath)))))))
@@ -533,12 +537,15 @@ with the rest."
 Every tab's panes and not only the active tab's: a reader looking for a
 terminal wants the ones that exist, and which tab herdr last focused is
 not something they chose.  The pane that started the workspace,
-usually its driving agent, leads, as it leads in the Agents panel."
+usually its driving agent, leads, as it leads in the Agents panel.
+Child panes follow immediately beneath their parent."
   (let ((id (gethash "workspace_id" workspace)))
-    (herdr-session-oldest-first
-     (seq-filter (lambda (pane)
-                   (equal (gethash "workspace_id" pane) id))
-                 (herdr-session-panes)))))
+    (herdr-session-tree-order
+     (herdr-session-oldest-first
+      (seq-filter (lambda (pane)
+                    (equal (gethash "workspace_id" pane) id))
+                  (herdr-session-panes)))
+     (herdr-session-panes))))
 
 (defun herdr-spaces--pane-label (pane)
   "Return the name to show for PANE.

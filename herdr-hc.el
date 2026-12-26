@@ -572,20 +572,26 @@ no status object."
         (gethash "app" status))
       (and app-entry (gethash "app" app-entry))))
 
-(defun herdr-hc--pane-node (terminal app-entry space-id tab-id focused-pane)
+(defun herdr-hc--pane-node (terminal app-entry space-id tab-id focused-pane
+                                     &optional parent-pane)
   "Return a snapshot pane node for TERMINAL.
 APP-ENTRY is its entry in the app layout, or nil.  SPACE-ID and TAB-ID
-place it in the tree.  FOCUSED-PANE is the app's focused pane id."
+place it in the tree.  FOCUSED-PANE is the app's focused pane id.
+PARENT-PANE, when non-nil, names the parent terminal address when
+TERMINAL does not carry one of its own."
   (let* ((address (gethash "address" terminal))
          (status (herdr-hc--agent-status terminal))
          (kind (herdr-hc--agent-kind terminal app-entry))
          (title (gethash "title" terminal))
          (created (gethash "created_ms" terminal))
+         (parent (or (gethash "parent" terminal) parent-pane))
          (app-pane (and app-entry (gethash "pane" app-entry)))
          (node (make-hash-table :test #'equal)))
     (puthash "pane_id" address node)
     (puthash "workspace_id" space-id node)
     (puthash "tab_id" tab-id node)
+    (when (and (stringp parent) (not (string-empty-p parent)))
+      (puthash "parent_pane_id" parent node))
     (puthash "cwd" (gethash "cwd" terminal) node)
     (puthash "title" title node)
     (puthash "terminal_title_stripped" title node)
@@ -714,23 +720,44 @@ status reply."
         (dolist (tab space-tabs)
           (let* ((tab-id (gethash "id" tab))
                  (entries (append (gethash "terminals" tab) nil))
+                 (tab-seen (make-hash-table :test #'equal))
                  (tab-panes nil))
             (dolist (entry entries)
               (let* ((address (gethash "terminal" entry))
                      (terminal (gethash address by-address)))
                 (when terminal
                   (puthash address t seen)
+                  (puthash address t tab-seen)
                   (push (herdr-hc--pane-node terminal entry space-id tab-id
                                              focused-pane)
                         tab-panes))))
             (dolist (entry entries)
-              (dolist (sub (append (gethash "sub_agents" entry) nil))
-                (let ((terminal (gethash sub by-address)))
-                  (when terminal
-                    (puthash sub t seen)
-                    (push (herdr-hc--pane-node terminal nil space-id tab-id
-                                               focused-pane)
-                          tab-panes)))))
+              (let ((parent-address (gethash "terminal" entry)))
+                (dolist (sub (append (gethash "sub_agents" entry) nil))
+                  (let ((terminal (gethash sub by-address)))
+                    (when (and terminal (not (gethash sub seen)))
+                      (puthash sub t seen)
+                      (puthash sub t tab-seen)
+                      (push (herdr-hc--pane-node terminal nil space-id tab-id
+                                                 focused-pane parent-address)
+                            tab-panes))))))
+            ;; Place nested child terminals (e.g. grandchildren not listed in
+            ;; `sub_agents') alongside their parent in this tab.
+            (let ((added t))
+              (while added
+                (setq added nil)
+                (dolist (terminal terminals)
+                  (let ((address (gethash "address" terminal))
+                        (parent (gethash "parent" terminal)))
+                    (when (and (not (gethash address seen))
+                               parent
+                               (gethash parent tab-seen))
+                      (puthash address t seen)
+                      (puthash address t tab-seen)
+                      (push (herdr-hc--pane-node terminal nil space-id tab-id
+                                                 focused-pane parent)
+                            tab-panes)
+                      (setq added t))))))
             (setq tab-panes (nreverse tab-panes))
             (setq space-panes (append space-panes tab-panes))
             (push (herdr-hc--tab-node tab space-id tab-panes
@@ -775,19 +802,45 @@ The label has the shape \"NAME / N\"; either part may be nil."
   (let ((labels (gethash "labels" terminal)))
     (and (hash-table-p labels) (gethash key labels))))
 
+(defun herdr-hc--ancestor-terminal (terminal by-address predicate)
+  "Return TERMINAL or its nearest ancestor in BY-ADDRESS matching PREDICATE."
+  (let ((cursor terminal)
+        (visited (make-hash-table :test #'equal))
+        (found nil))
+    (while (and cursor (not found))
+      (let ((address (gethash "address" cursor)))
+        (if (gethash address visited)
+            (setq cursor nil)
+          (puthash address t visited)
+          (if (funcall predicate cursor)
+              (setq found cursor)
+            (let ((parent (gethash "parent" cursor)))
+              (setq cursor (and parent (gethash parent by-address))))))))
+    found))
+
 (defun herdr-hc--build-from-labels (terminals _layout)
   "Return (WORKSPACES TABS PANES AGENTS) built from TERMINALS' labels.
 Used when herdr-app is not running and for terminals it did not place."
-  (let ((workspaces (make-hash-table :test #'equal))
+  (let ((by-address (make-hash-table :test #'equal))
+        (workspaces (make-hash-table :test #'equal))
         (tabs (make-hash-table :test #'equal))
         (panes nil)
         (order-w nil)
         (order-t nil))
     (dolist (terminal terminals)
-      (let* ((where (herdr-hc--where-parts terminal))
-             (space-id (or (herdr-hc--label-of terminal "herdr.space")
-                           (concat "cwd:" (or (gethash "cwd" terminal) ""))))
+      (puthash (gethash "address" terminal) terminal by-address))
+    (dolist (terminal terminals)
+      (let* ((space-src (or (herdr-hc--ancestor-terminal
+                             terminal by-address
+                             (lambda (item)
+                               (herdr-hc--label-of item "herdr.space")))
+                            terminal))
+             (where (or (herdr-hc--where-parts terminal)
+                        (herdr-hc--where-parts space-src)))
+             (space-id (or (herdr-hc--label-of space-src "herdr.space")
+                           (concat "cwd:" (or (gethash "cwd" space-src) ""))))
              (tab-id (or (herdr-hc--label-of terminal "herdr.tab")
+                         (herdr-hc--label-of space-src "herdr.tab")
                          (concat space-id ":tab")))
              (pane (herdr-hc--pane-node terminal nil space-id tab-id nil)))
         (push pane panes)
@@ -879,6 +932,7 @@ Used when herdr-app is not running and for terminals it did not place."
                            (gethash "tabs" snap))
                    (mapcar (lambda (a)
                              (list (gethash "pane_id" a)
+                                   (gethash "parent_pane_id" a)
                                    (gethash "agent" a)
                                    (gethash "agent_status" a)
                                    (gethash "title" a)
@@ -886,6 +940,7 @@ Used when herdr-app is not running and for terminals it did not place."
                            (gethash "agents" snap))
                    (mapcar (lambda (p)
                              (list (gethash "pane_id" p)
+                                   (gethash "parent_pane_id" p)
                                    (gethash "agent_status" p)
                                    (gethash "focused" p)
                                    (gethash "cwd" p)))

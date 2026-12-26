@@ -222,6 +222,101 @@ they sit in is the same for both and says nothing."
       (should-not (plist-get entry :detail))
       (should-not (plist-get entry :aside)))))
 
+;;; Parent-Child Hierarchy
+
+(ert-deftest herdr-agents--sorted:nests-children-under-their-parent ()
+  "Child agents appear immediately under their parent, even if younger than other roots."
+  (herdr-session-with-snapshot
+      (herdr-agents-tests--panes
+       (append (herdr-agents-tests--agent "p1" "pi" "done")
+               (list :terminal_id (herdr-session-tests--terminal 100)))
+       (append (herdr-agents-tests--agent "p2" "pi" "done")
+               (list :terminal_id (herdr-session-tests--terminal 200)))
+       (append (herdr-agents-tests--agent "p1-c1" "pi" "working")
+               (list :parent_pane_id "p1"
+                     :terminal_id (herdr-session-tests--terminal 300)))
+       (append (herdr-agents-tests--agent "p1-c1-g1" "pi" "working")
+               (list :parent_pane_id "p1-c1"
+                     :terminal_id (herdr-session-tests--terminal 400)))
+       (append (herdr-agents-tests--agent "p1-c2" "pi" "idle")
+               (list :parent_pane_id "p1"
+                     :terminal_id (herdr-session-tests--terminal 500))))
+    (should (equal (mapcar (lambda (agent) (gethash "pane_id" agent))
+                           (herdr-agents--sorted))
+                   '("p1" "p1-c1" "p1-c1-g1" "p1-c2" "p2")))))
+
+(ert-deftest herdr-agents--sorted:bridges-intermediate-non-agent-parent ()
+  "A child agent spawned through a shell pane stays nested under its ancestor agent."
+  (herdr-session-with-snapshot
+      (list :panes
+            (vector
+             (list :pane_id "p1" :workspace_id "w1" :tab_id "w1:t1"
+                   :agent "pi" :agent_status "done"
+                   :terminal_id (herdr-session-tests--terminal 100))
+             (list :pane_id "sh" :workspace_id "w1" :tab_id "w1:t1"
+                   :parent_pane_id "p1"
+                   :terminal_id (herdr-session-tests--terminal 200))
+             (list :pane_id "p2" :workspace_id "w1" :tab_id "w1:t1"
+                   :parent_pane_id "sh" :agent "pi" :agent_status "working"
+                   :terminal_id (herdr-session-tests--terminal 300)))
+            :agents
+            (vector
+             (append (herdr-agents-tests--agent "p1" "pi" "done")
+                     (list :terminal_id (herdr-session-tests--terminal 100)))
+             (append (herdr-agents-tests--agent "p2" "pi" "working")
+                     (list :parent_pane_id "sh"
+                           :terminal_id (herdr-session-tests--terminal 300)))))
+    (let* ((tree (herdr-agents--tree))
+           (child (cadr tree)))
+      (should (equal (mapcar (lambda (item) (gethash "pane_id" (car item))) tree)
+                     '("p1" "p2")))
+      (should (equal (cdr child) '(t))))))
+
+(ert-deftest herdr-agents-refresh:renders-nested-children-without-blank-gap ()
+  "Child agents render directly below their parent with tree connectors."
+  (let ((herdr-agents-buffer-name " *herdr-agents-tree-test*"))
+    (unwind-protect
+        (herdr-session-with-snapshot
+            (list :workspaces
+                  (vector (list :workspace_id "w1" :label "proj"))
+                  :agents
+                  (vector
+                   (append (herdr-agents-tests--agent "p1" "pi" "done")
+                           (list :title "parent"
+                                 :terminal_id (herdr-session-tests--terminal 100)))
+                   (append (herdr-agents-tests--agent "p2" "pi" "idle")
+                           (list :title "other"
+                                 :terminal_id (herdr-session-tests--terminal 200)))
+                   (append (herdr-agents-tests--agent "c1" "pi" "working")
+                           (list :parent_pane_id "p1" :title "child-one"
+                                 :terminal_id (herdr-session-tests--terminal 300)))
+                   (append (herdr-agents-tests--agent "g1" "pi" "working")
+                           (list :parent_pane_id "c1" :title "grandchild"
+                                 :terminal_id (herdr-session-tests--terminal 350)))
+                   (append (herdr-agents-tests--agent "c2" "pi" "idle")
+                           (list :parent_pane_id "p1" :title "child-two"
+                                 :terminal_id (herdr-session-tests--terminal 400)))))
+          (cl-letf (((symbol-function 'herdr-machines-list)
+                     (lambda ()
+                       (list (list :id "local" :label "local" :status 'online
+                                   :snapshot herdr-session--snapshot)))))
+            (herdr-agents-refresh)
+            (with-current-buffer herdr-agents-buffer-name
+              (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+                ;; Parent and its children appear on consecutive lines with tree connectors.
+                (should (string-match-p
+                         "parent\n ├ .*child-one\n │ └ .*grandchild\n └ .*child-two\n\n .*other"
+                         text)))
+              ;; Stepping walks through every parent and child row individually.
+              (herdr-panel-first-row)
+              (let ((visited (list (herdr-agents--pane-at-point))))
+                (while (herdr-panel--step 1)
+                  (push (herdr-agents--pane-at-point) visited))
+                (should (equal (nreverse visited)
+                               '("p1" "c1" "g1" "c2" "p2")))))))
+      (when-let* ((buffer (get-buffer herdr-agents-buffer-name)))
+        (kill-buffer buffer)))))
+
 ;;; _
 (provide 'herdr-agents-tests)
 ;; Local Variables:
