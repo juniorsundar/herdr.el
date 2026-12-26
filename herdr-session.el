@@ -51,6 +51,7 @@
 (require 'subr-x)
 
 (require 'herdr-api)
+(require 'herdr-hc)
 (require 'herdr-notifications)
 
 ;;; Options
@@ -176,9 +177,12 @@ after the server was restarted."
   (let ((herdr-api-socket (default-value 'herdr-api-socket)))
     (herdr-session-refresh)
     (setq herdr-session--subscription
-          (herdr-api-subscribe herdr-session-events
-                               #'herdr-session--note-event
-                               #'herdr-session--note-closed))
+          (if (herdr-hc-backend-p)
+              (herdr-hc-subscribe #'herdr-session--note-event
+                                  #'herdr-session--note-closed)
+            (herdr-api-subscribe herdr-session-events
+                                 #'herdr-session--note-event
+                                 #'herdr-session--note-closed)))
     (herdr-notifications-start))
   (when herdr-session-poll-interval
     (setq herdr-session--poll-timer
@@ -198,7 +202,9 @@ after the server was restarted."
         herdr-session--poll-timer nil)
   (herdr-session--cancel-refresh)
   (herdr-notifications-stop)
-  (herdr-api-unsubscribe herdr-session--subscription)
+  (if (herdr-hc-backend-p)
+      (herdr-hc-unsubscribe herdr-session--subscription)
+    (herdr-api-unsubscribe herdr-session--subscription))
   (setq herdr-session--subscription nil))
 
 (defun herdr-session-live-p ()
@@ -218,12 +224,24 @@ This blocks, so it must not run from a process filter; see
   (herdr-session--cancel-refresh)
   (let (snapshot)
     (unwind-protect
-        (let ((herdr-api-socket (default-value 'herdr-api-socket)))
-          (setq snapshot
-                (gethash "snapshot"
-                         (herdr-api-request "session.snapshot"))))
+        (setq snapshot (herdr-session--fetch-snapshot))
       (herdr-session--cancel-refresh))
     (herdr-session--install-snapshot snapshot (and force 'force))))
+
+(defun herdr-session--fetch-snapshot ()
+  "Return a fresh snapshot hash table from the current backend."
+  (if (herdr-hc-backend-p)
+      (herdr-hc-snapshot)
+    (gethash "snapshot"
+             (let ((herdr-api-socket (default-value 'herdr-api-socket)))
+               (herdr-api-request "session.snapshot")))))
+
+(defun herdr-session--fetch-snapshot-async (on-success on-error)
+  "Request a snapshot without blocking, calling ON-SUCCESS or ON-ERROR."
+  (if (herdr-hc-backend-p)
+      (herdr-hc-snapshot-async on-success on-error)
+    (let ((herdr-api-socket (default-value 'herdr-api-socket)))
+      (herdr-api-request-async "session.snapshot" nil on-success on-error))))
 
 (defun herdr-session--install-snapshot (snapshot announcement-mode)
   "Install SNAPSHOT and announce its change.
@@ -292,12 +310,10 @@ callbacks consume the event loop."
       (setq herdr-session--refresh-pending t)
     (setq herdr-session--refresh-pending nil)
     (with-demoted-errors "herdr-session refresh: %S"
-      (let ((herdr-api-socket (default-value 'herdr-api-socket)))
-        (setq herdr-session--refresh-process
-              (herdr-api-request-async
-               "session.snapshot" nil
-               #'herdr-session--receive-refresh
-               #'herdr-session--refresh-failed))))))
+      (setq herdr-session--refresh-process
+            (herdr-session--fetch-snapshot-async
+             #'herdr-session--receive-refresh
+             #'herdr-session--refresh-failed)))))
 
 (defun herdr-session--receive-refresh (result process)
   "Install RESULT when PROCESS is the current automatic refresh."
@@ -329,7 +345,9 @@ callbacks consume the event loop."
 
 (defun herdr-session--cancel-refresh ()
   "Cancel the current automatic refresh and clear pending work."
-  (herdr-api-cancel-request herdr-session--refresh-process)
+  (if (herdr-hc-backend-p)
+      (herdr-hc-cancel-request herdr-session--refresh-process)
+    (herdr-api-cancel-request herdr-session--refresh-process))
   (setq herdr-session--refresh-process nil
         herdr-session--refresh-pending nil
         herdr-session--refresh-generation

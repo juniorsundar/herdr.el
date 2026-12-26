@@ -28,6 +28,7 @@
 ;;; Code:
 
 (require 'herdr-api)
+(require 'herdr-hc)
 (require 'notifications)
 (require 'subr-x)
 
@@ -80,7 +81,8 @@ identifies a restarted server whose sequence counter starts over.")
 (defun herdr-notifications-start ()
   "Subscribe to custom notifications for the current session socket."
   (herdr-notifications-stop)
-  (when herdr-notifications-enabled
+  ;; herdr-core has no custom notification stream to subscribe to.
+  (when (and herdr-notifications-enabled (not (herdr-hc-backend-p)))
     (let* ((socket (herdr-api-socket-path))
            (attributes (file-attributes socket))
            (server (list socket

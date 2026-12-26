@@ -37,6 +37,7 @@
 (require 'seq)
 (require 'subr-x)
 
+(require 'herdr-hc)
 (require 'herdr-panel)
 (require 'herdr-session)
 
@@ -114,11 +115,26 @@ like the saved machines listed beside it.  A string is used as it is."
 
 (defun herdr-machines-refresh ()
   "Read saved profiles and start due machine probes."
-  (let ((profiles (herdr-machines--read-profiles)))
-    (herdr-machines--forget-removed-profiles profiles)
-    (setq herdr-machines--profiles profiles))
-  (dolist (profile herdr-machines--profiles)
-    (herdr-machines--probe-if-due profile)))
+  (if (herdr-hc-backend-p)
+      (herdr-machines--refresh-hc)
+    (let ((profiles (herdr-machines--read-profiles)))
+      (herdr-machines--forget-removed-profiles profiles)
+      (setq herdr-machines--profiles profiles))
+    (dolist (profile herdr-machines--profiles)
+      (herdr-machines--probe-if-due profile))))
+
+(defun herdr-machines--refresh-hc ()
+  "Read machine profiles from herdr-core, which owns the machines."
+  (let ((profiles (herdr-hc-machines))
+        (statuses (make-hash-table :test #'equal)))
+    (dolist (profile profiles)
+      (puthash (gethash "id" profile)
+               (if (equal (gethash "state" profile) "connected")
+                   'online
+                 'reconnecting)
+               statuses))
+    (setq herdr-machines--profiles profiles
+          herdr-machines--statuses statuses)))
 
 ;;; Profiles
 
