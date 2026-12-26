@@ -489,22 +489,30 @@ Return the parsed reply, or signal `herdr-api-rejected' on error."
 (defun herdr-hc-workspace-create (&optional directory machine)
   "Create a space or terminal in DIRECTORY and return its terminal address.
 MACHINE, when non-nil, names the remote machine to create it on.  Uses
-`herdr-app' when its socket exists, leaving window focus where it is;
+`herdr-app' when it is reachable, leaving window focus where it is;
 otherwise starts a shell directly through herdr-core."
-  (if (file-exists-p (herdr-hc-app-socket-path))
-      (let ((args (make-hash-table :test #'equal)))
-        (puthash "focus" :false args)
-        (when directory
-          (puthash "folder" directory args))
-        (when machine
-          (puthash "machine" machine args))
-        (gethash "terminal" (herdr-hc-app-do "space.new" args)))
-    (let ((params (make-hash-table :test #'equal)))
-      (when directory
-        (puthash "cwd" directory params))
-      (when machine
-        (puthash "on" machine params))
-      (gethash "address" (herdr-hc-request "terminal.run" params)))))
+  (let ((fallback t)
+        (terminal nil))
+    (when (file-exists-p (herdr-hc-app-socket-path))
+      (condition-case nil
+          (let ((args (make-hash-table :test #'equal)))
+            (puthash "focus" :false args)
+            (when directory
+              (puthash "folder" directory args))
+            (when machine
+              (puthash "machine" machine args))
+            (setq terminal (gethash "terminal"
+                                    (herdr-hc-app-do "space.new" args))
+                  fallback nil))
+        (herdr-api-unavailable nil)))
+    (if fallback
+        (let ((params (make-hash-table :test #'equal)))
+          (when directory
+            (puthash "cwd" directory params))
+          (when machine
+            (puthash "on" machine params))
+          (gethash "address" (herdr-hc-request "terminal.run" params)))
+      terminal)))
 
 (defun herdr-hc-pane-split (pane direction)
   "Split PANE in DIRECTION (\"right\" or \"down\") and return the new address."

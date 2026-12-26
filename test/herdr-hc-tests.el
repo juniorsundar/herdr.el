@@ -526,6 +526,39 @@ HANDLER is called with (CLIENT LINE) for each complete line received."
         (should (member "terminal.run" core-calls))
         (should (member "terminal.kill" core-calls))))))
 
+(ert-deftest herdr-hc-workspace-create-falls-back-on-stale-app-socket ()
+  "Fall back to herdr-core when herdr-app.sock exists but refuses connections."
+  (let* ((dir (make-temp-file "herdr-hc-stale-" t))
+         (core-sock (expand-file-name "core.sock" dir))
+         (app-sock (expand-file-name "herdr-app.sock" dir))
+         (core-calls nil))
+    (unwind-protect
+        (progn
+          ;; Create a real stale AF_UNIX socket file (bind + listen + close).
+          (should (zerop (call-process
+                          "python3" nil nil nil "-c"
+                          "import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); s.close()"
+                          app-sock)))
+          (should (file-exists-p app-sock))
+          (herdr-hc-tests-with-socket core-sock
+              (lambda (client line)
+                (let* ((req (json-parse-string line :false-object nil :null-object nil))
+                       (id (gethash "id" req))
+                       (method (gethash "method" req)))
+                  (push method core-calls)
+                  (process-send-string
+                   client
+                   (concat
+                    (json-serialize
+                     (list :jsonrpc "2.0" :id id
+                           :result (list :address "t100")))
+                    "\n"))))
+            (let ((herdr-hc-socket core-sock)
+                  (herdr-hc-app-socket app-sock))
+              (should (equal (herdr-hc-workspace-create "/tmp" "wh") "t100"))
+              (should (equal core-calls '("terminal.run"))))))
+      (delete-directory dir t))))
+
 ;;; _
 (provide 'herdr-hc-tests)
 ;; Local Variables:
