@@ -75,6 +75,7 @@
 (require 'seq)
 
 (require 'herdr-api)
+(require 'herdr-hc)
 (require 'herdr-session)
 
 ;;; Options
@@ -310,13 +311,18 @@ directory when the current buffer is remote."
                 (or cwd (if (file-remote-p default-directory)
                             "~"
                           default-directory)))))
-         (params (and directory (list :cwd directory)))
-         (result (if connection
-                     (let ((herdr-api-socket (plist-get connection :socket)))
-                       (herdr-api-request "workspace.create" params))
-                   (herdr-api-request "workspace.create" params)))
-         (root (gethash "root_pane" result))
-         (pane (and root (gethash "pane_id" root))))
+         (pane (if (and (null connection) (herdr-hc-backend-p))
+                   (herdr-hc-workspace-create directory)
+                 (let* ((params (and directory (list :cwd directory)))
+                        (result (if connection
+                                    (let ((herdr-api-socket
+                                           (plist-get connection :socket)))
+                                      (herdr-api-request "workspace.create"
+                                                         params))
+                                  (herdr-api-request "workspace.create"
+                                                     params)))
+                        (root (gethash "root_pane" result)))
+                   (and root (gethash "pane_id" root))))))
     ;; The call itself succeeded; herdr just answered with a shape this
     ;; command cannot use, which is ours to report, not the API's.
     (unless pane
@@ -347,11 +353,13 @@ program in a herdr pane, so moving herdr's focus would send the
 keyboard to the new pane and take it away from Emacs.  The window
 opened here takes what is typed instead."
   (let* ((pane (herdr-term--this-pane))
-         (result (herdr-api-request "pane.split"
-                                    (list :target_pane_id pane
-                                          :direction direction)))
-         (created (gethash "pane" result))
-         (new (and created (gethash "pane_id" created))))
+         (new (if (and (null herdr-term--connection) (herdr-hc-backend-p))
+                  (herdr-hc-pane-split pane direction)
+                (let* ((result (herdr-api-request "pane.split"
+                                                  (list :target_pane_id pane
+                                                        :direction direction)))
+                       (created (gethash "pane" result)))
+                  (and created (gethash "pane_id" created))))))
     ;; The call itself succeeded; herdr just answered with a shape this
     ;; command cannot use, which is ours to report, not the API's.
     (unless new
@@ -401,7 +409,9 @@ last tab, so this can take more than the pane named."
   (let ((pane (herdr-term--this-pane)))
     (unless (y-or-n-p (format "End herdr pane %s? " pane))
       (user-error "Pane %s left alone" pane))
-    (herdr-api-request "pane.close" (list :pane_id pane))
+    (if (and (null herdr-term--connection) (herdr-hc-backend-p))
+        (herdr-hc-pane-close pane)
+      (herdr-api-request "pane.close" (list :pane_id pane)))
     (let ((window (selected-window)))
       (kill-buffer)
       ;; Only a window this package split off another goes with the pane
@@ -701,6 +711,13 @@ frame, so this doubles as the only resync the protocol offers."
           herdr-term--close-reason nil
           herdr-term--pane-gone nil
           herdr-term--last-reconnect (float-time))
+    (if (herdr-hc-backend-p)
+        (herdr-hc-term-start-stream buffer)
+      (herdr-term--start-stream-multiplexer buffer))))
+
+(defun herdr-term--start-stream-multiplexer (buffer)
+  "Start a stream for BUFFER against the herdr multiplexer."
+  (with-current-buffer buffer
     (let* ((subcommand (if herdr-term--writable "control" "observe"))
            (arguments
             (append (list "terminal" "session" subcommand herdr-term--pane
@@ -759,7 +776,7 @@ exits without ever syncing is retried
 invalid pane never becomes valid."
   (let ((buffer (process-get process 'herdr-term-buffer)))
     (when (and (buffer-live-p buffer)
-               (memq (process-status process) '(exit signal)))
+               (memq (process-status process) '(exit signal closed failed)))
       (with-current-buffer buffer
         (let ((detail (or herdr-term--close-reason (string-trim event))))
           (cond
@@ -1301,9 +1318,13 @@ makes."
     (advice-remove 'process-send-string #'herdr-term--divert-input)))
 
 (defun herdr-term--send-command (command)
-  "Write COMMAND, a plist, to the control stream as one JSON line."
-  (process-send-string herdr-term--process
-                       (concat (json-serialize command) "\n")))
+  "Write COMMAND, a plist, to the control stream as one JSON line.
+Against herdr-core the stream is a framed attach connection, and the
+command is sent as the frame it stands for instead."
+  (if (process-get herdr-term--process 'herdr-hc-term)
+      (herdr-hc-term-send-command herdr-term--process command)
+    (process-send-string herdr-term--process
+                         (concat (json-serialize command) "\n"))))
 
 (defun herdr-term--send-input (bytes)
   "Forward raw terminal input BYTES to the stream as `terminal.input'."
@@ -1337,7 +1358,9 @@ makes."
 (defun herdr-term--panes ()
   "Return an alist of (PANE-ID . INFO) for every live herdr pane.
 INFO is the hash-table herdr reported for that pane."
-  (let ((panes (gethash "panes" (herdr-api-request "pane.list"))))
+  (let ((panes (if (herdr-hc-backend-p)
+                   (herdr-hc-panes)
+                 (gethash "panes" (herdr-api-request "pane.list")))))
     (seq-map (lambda (pane) (cons (gethash "pane_id" pane) pane))
              (or panes []))))
 

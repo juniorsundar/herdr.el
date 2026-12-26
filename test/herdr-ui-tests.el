@@ -398,7 +398,8 @@ meets when it steps onto a tab made a keystroke ago.  So
 to fail, by resolving against the tree the walk had just routed around
 — and only the terminal it would open is stubbed out."
   (declare (indent 2) (debug t))
-  `(let ((herdr-ui-tests--asked nil)
+  `(let ((herdr-backend 'herdr)
+         (herdr-ui-tests--asked nil)
          (herdr-ui-tests--visited nil)
          (herdr-ui-tests--opened nil)
          (herdr-term--pane "w1:p1"))
@@ -538,19 +539,21 @@ and take it away from this Emacs."
   "A tab made a keystroke ago is not in the session tree yet.
 Read from the tree, a walk taken straight after making a tab would step
 past the very tab it was asked to make."
-  (cl-letf (((symbol-function 'herdr-session-tabs)
-             (lambda (&rest _) (error "The tree must not be read here")))
-            ((symbol-function 'herdr-api-request)
-             (lambda (&rest _)
-               (json-parse-string
-                "{\"tabs\":[{\"tab_id\":\"w1:t1\"},{\"tab_id\":\"w1:t2\"}]}"))))
-    (should (equal (herdr-ui--tabs "w1") '("w1:t1" "w1:t2")))))
+  (let ((herdr-backend 'herdr))
+    (cl-letf (((symbol-function 'herdr-session-tabs)
+               (lambda (&rest _) (error "The tree must not be read here")))
+              ((symbol-function 'herdr-api-request)
+               (lambda (&rest _)
+                 (json-parse-string
+                  "{\"tabs\":[{\"tab_id\":\"w1:t1\"},{\"tab_id\":\"w1:t2\"}]}"))))
+      (should (equal (herdr-ui--tabs "w1") '("w1:t1" "w1:t2"))))))
 
 (ert-deftest herdr-ui--tabs:tolerates-an-answer-carrying-none ()
   "A result with no tabs is empty, not malformed."
-  (cl-letf (((symbol-function 'herdr-api-request)
-             (lambda (&rest _) (json-parse-string "{}"))))
-    (should (null (herdr-ui--tabs "w1")))))
+  (let ((herdr-backend 'herdr))
+    (cl-letf (((symbol-function 'herdr-api-request)
+               (lambda (&rest _) (json-parse-string "{}"))))
+      (should (null (herdr-ui--tabs "w1"))))))
 
 (ert-deftest herdr-ui-tab-close:closes-the-tab-once-answered-for ()
   "Saying yes closes the tab this terminal sits in."
@@ -592,13 +595,14 @@ The tab and every pane in it would go for every client of the session."
   "A pane made a keystroke ago is not in the session tree yet.
 Left to the tree alone, a tab command would refuse to act on the very
 pane it was just given."
-  (cl-letf (((symbol-function 'herdr-session-pane) (lambda (&rest _) nil))
-            ((symbol-function 'herdr-api-request)
-             (lambda (&rest _)
-               (json-parse-string
-                "{\"pane\":{\"pane_id\":\"w1:p2\",\"tab_id\":\"w1:t1\"}}"))))
-    (should (equal (gethash "tab_id" (herdr-ui--pane-node "w1:p2"))
-                   "w1:t1"))))
+  (let ((herdr-backend 'herdr))
+    (cl-letf (((symbol-function 'herdr-session-pane) (lambda (&rest _) nil))
+              ((symbol-function 'herdr-api-request)
+               (lambda (&rest _)
+                 (json-parse-string
+                  "{\"pane\":{\"pane_id\":\"w1:p2\",\"tab_id\":\"w1:t1\"}}"))))
+      (should (equal (gethash "tab_id" (herdr-ui--pane-node "w1:p2"))
+                     "w1:t1")))))
 
 (ert-deftest herdr-ui--pane-node:spends-no-call-on-what-the-tree-has ()
   "The tree answers when it can, so a walk costs no connection."

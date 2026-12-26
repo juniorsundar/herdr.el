@@ -975,7 +975,8 @@ RESULT is a JSON string, parsed the way the real call parses a reply.
 assert on the parameters as well as on what the command did with the
 answer."
   (declare (indent 1) (debug t))
-  `(let ((herdr-term-tests--asked nil))
+  `(let ((herdr-backend 'herdr)
+         (herdr-term-tests--asked nil))
      (cl-letf (((symbol-function 'herdr-api-request)
                 (lambda (method &optional params)
                   (push (cons method params) herdr-term-tests--asked)
@@ -1084,21 +1085,23 @@ take the layout apart on the way to closing one pane."
   "A pane split a keystroke ago is not in the session tree yet.
 Read from the tree, the walk would call the new pane the only one in
 its tab, which is the state the tree is a moment behind on."
-  (cl-letf (((symbol-function 'herdr-session-pane)
-             (lambda (&rest _) (error "The tree must not be read here")))
-            ((symbol-function 'herdr-api-request)
-             (lambda (&rest _)
-               (json-parse-string
-                "{\"panes\":[{\"pane_id\":\"w1:p1\",\"tab_id\":\"w1:t1\"},\
+  (let ((herdr-backend 'herdr))
+    (cl-letf (((symbol-function 'herdr-session-pane)
+               (lambda (&rest _) (error "The tree must not be read here")))
+              ((symbol-function 'herdr-api-request)
+               (lambda (&rest _)
+                 (json-parse-string
+                  "{\"panes\":[{\"pane_id\":\"w1:p1\",\"tab_id\":\"w1:t1\"},\
 {\"pane_id\":\"w1:p2\",\"tab_id\":\"w1:t1\"},\
 {\"pane_id\":\"w1:p3\",\"tab_id\":\"w1:t2\"}]}"))))
-    (should (equal (herdr-term--tab-panes "w1:p2") '("w1:p1" "w1:p2")))))
+      (should (equal (herdr-term--tab-panes "w1:p2") '("w1:p1" "w1:p2"))))))
 
 (ert-deftest herdr-term--tab-panes:says-nothing-for-a-pane-herdr-lost ()
   "A pane herdr no longer reports has no tab and so no siblings."
-  (cl-letf (((symbol-function 'herdr-api-request)
-             (lambda (&rest _) (json-parse-string "{\"panes\":[]}"))))
-    (should (null (herdr-term--tab-panes "w1:p1")))))
+  (let ((herdr-backend 'herdr))
+    (cl-letf (((symbol-function 'herdr-api-request)
+               (lambda (&rest _) (json-parse-string "{\"panes\":[]}"))))
+      (should (null (herdr-term--tab-panes "w1:p1"))))))
 
 (ert-deftest herdr-term-other-pane:refuses-when-the-tab-holds-one ()
   "A tab of one pane has nowhere to move to, and says so."
@@ -1112,30 +1115,33 @@ its tab, which is the state the tree is a moment behind on."
 
 (ert-deftest herdr-term--panes:pairs-ids-with-info ()
   "Each pane is keyed by its own identifier."
-  (cl-letf (((symbol-function 'herdr-api-request)
-             (lambda (&rest _)
-               (json-parse-string
-                "{\"panes\":[{\"pane_id\":\"w1:p1\",\"cwd\":\"/tmp\"},\
+  (let ((herdr-backend 'herdr))
+    (cl-letf (((symbol-function 'herdr-api-request)
+               (lambda (&rest _)
+                 (json-parse-string
+                  "{\"panes\":[{\"pane_id\":\"w1:p1\",\"cwd\":\"/tmp\"},\
 {\"pane_id\":\"w2:p1\",\"cwd\":\"/var\"}]}"))))
-    (let ((panes (herdr-term--panes)))
-      (should (equal (mapcar #'car panes) '("w1:p1" "w2:p1")))
-      (should (equal (gethash "cwd" (cdr (assoc "w2:p1" panes))) "/var")))))
+      (let ((panes (herdr-term--panes)))
+        (should (equal (mapcar #'car panes) '("w1:p1" "w2:p1")))
+        (should (equal (gethash "cwd" (cdr (assoc "w2:p1" panes))) "/var"))))))
 
 (ert-deftest herdr-term--panes:tolerates-no-panes ()
   "A result carrying no panes is empty, not malformed."
-  (cl-letf (((symbol-function 'herdr-api-request)
-             (lambda (&rest _) (json-parse-string "{}"))))
-    (should (null (herdr-term--panes)))))
+  (let ((herdr-backend 'herdr))
+    (cl-letf (((symbol-function 'herdr-api-request)
+               (lambda (&rest _) (json-parse-string "{}"))))
+      (should (null (herdr-term--panes))))))
 
 (ert-deftest herdr-term-read-pane:reports-an-empty-session ()
   "No panes is an ordinary state herdr reports, not a failed call.
 It deserves a message saying what to do, not an API error."
-  (cl-letf (((symbol-function 'herdr-api-request)
-             (lambda (&rest _) (json-parse-string "{}"))))
-    (let ((error-data (should-error (herdr-term-read-pane "Pane: ")
-                                    :type 'user-error)))
-      (should-not (eq (car error-data) 'herdr-api-error))
-      (should (string-match-p "No live herdr panes" (cadr error-data))))))
+  (let ((herdr-backend 'herdr))
+    (cl-letf (((symbol-function 'herdr-api-request)
+               (lambda (&rest _) (json-parse-string "{}"))))
+      (let ((error-data (should-error (herdr-term-read-pane "Pane: ")
+                                      :type 'user-error)))
+        (should-not (eq (car error-data) 'herdr-api-error))
+        (should (string-match-p "No live herdr panes" (cadr error-data)))))))
 
 (ert-deftest herdr-term--sentinel:does-not-retry-a-pane-that-is-gone ()
   "A pane herdr no longer has is an ending, not a dropped stream.

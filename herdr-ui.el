@@ -55,6 +55,7 @@
 
 (require 'herdr-agents)
 (require 'herdr-api)
+(require 'herdr-hc)
 (require 'herdr-machines)
 (require 'herdr-panel)
 (require 'herdr-session)
@@ -457,7 +458,10 @@ been asked for."
 
 (defun herdr-ui--panes (tab)
   "Return the identifiers of TAB's panes, as herdr reports them now."
-  (let ((panes (gethash "panes" (herdr-api-request "pane.list"))))
+  (let ((panes (if (and (not (bound-and-true-p herdr-term--connection))
+                        (herdr-hc-backend-p))
+                   (herdr-hc-panes)
+                 (gethash "panes" (herdr-api-request "pane.list")))))
     (delq nil
           (mapcar (lambda (pane)
                     (and (equal (gethash "tab_id" pane) tab)
@@ -593,7 +597,10 @@ and a command that read the tree alone would refuse to act on the very
 pane it was just given."
   (or (and (not (bound-and-true-p herdr-term--connection))
            (herdr-session-pane pane))
-      (gethash "pane" (herdr-api-request "pane.get" (list :pane_id pane)))))
+      (if (and (not (bound-and-true-p herdr-term--connection))
+               (herdr-hc-backend-p))
+          (herdr-hc-pane pane)
+        (gethash "pane" (herdr-api-request "pane.get" (list :pane_id pane))))))
 
 (defun herdr-ui--this-node ()
   "Return what herdr knows about the pane this buffer mirrors.
@@ -618,12 +625,17 @@ With a prefix argument, LABEL names the tab; otherwise herdr numbers
 it.  The new pane runs a shell in the workspace's own directory."
   (interactive (list (when current-prefix-arg
                        (read-string "New tab label: "))))
-  (let* ((result (herdr-api-request
-                  "tab.create"
-                  (append (list :workspace_id (herdr-ui--this-workspace))
-                          (when label (list :label label)))))
-         (root (gethash "root_pane" result))
-         (pane (and root (gethash "pane_id" root))))
+  (let* ((pane
+          (if (and (not (bound-and-true-p herdr-term--connection))
+                   (herdr-hc-backend-p))
+              (herdr-hc-tab-create (herdr-ui--this-workspace) label)
+            (let* ((result (herdr-api-request
+                            "tab.create"
+                            (append (list :workspace_id
+                                          (herdr-ui--this-workspace))
+                                    (when label (list :label label)))))
+                   (root (gethash "root_pane" result)))
+              (and root (gethash "pane_id" root))))))
     ;; The call itself succeeded; herdr just answered with a shape this
     ;; command cannot use, which is ours to report, not the API's.
     (unless pane
@@ -647,7 +659,10 @@ workspace along with its last tab."
     (let ((panes (herdr-ui--panes tab))
           (connection-id (plist-get (bound-and-true-p herdr-term--connection)
                                     :id)))
-      (herdr-api-request "tab.close" (list :tab_id tab))
+      (if (and (not (bound-and-true-p herdr-term--connection))
+               (herdr-hc-backend-p))
+          (herdr-hc-tab-close tab)
+        (herdr-api-request "tab.close" (list :tab_id tab)))
       ;; A stream whose pane has gone takes its buffer down on its own,
       ;; under `herdr-term-pane-gone-action'.  Doing it here as well is
       ;; what makes the buffers go with the tab rather than a moment
@@ -671,8 +686,11 @@ workspace along with its last tab."
 The name replaces the number on the tab line, here and in herdr's own
 window."
   (interactive (list (read-string "Rename tab to: ")))
-  (herdr-api-request "tab.rename"
-                     (list :tab_id (herdr-ui--this-tab) :label label)))
+  (if (and (not (bound-and-true-p herdr-term--connection))
+           (herdr-hc-backend-p))
+      (herdr-hc-tab-rename (herdr-ui--this-tab) label)
+    (herdr-api-request "tab.rename"
+                       (list :tab_id (herdr-ui--this-tab) :label label))))
 
 ;;;###autoload
 (defun herdr-ui-tab-next ()
@@ -704,9 +722,12 @@ Asked of herdr rather than read from the session tree, for the reason
 `herdr-ui--pane-node' gives: a tab made a keystroke ago is not in the
 tree yet, and a walk that read it would step straight past the tab it
 was just asked to make."
-  (let ((tabs (gethash "tabs" (herdr-api-request
-                               "tab.list"
-                               (list :workspace_id workspace)))))
+  (let ((tabs (if (and (not (bound-and-true-p herdr-term--connection))
+                       (herdr-hc-backend-p))
+                  (herdr-hc-tabs workspace)
+                (gethash "tabs" (herdr-api-request
+                                 "tab.list"
+                                 (list :workspace_id workspace))))))
     (mapcar (lambda (node) (gethash "tab_id" node)) (or tabs []))))
 
 ;;;###autoload

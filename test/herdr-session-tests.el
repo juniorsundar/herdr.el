@@ -450,31 +450,32 @@ to the same thing."
                                 (list :pane_id "w1:p1" :agent "codex"
                                       :name "c-generation"
                                       :title title))))))))
-      (cl-letf (((symbol-function 'herdr-api-request)
-                 (lambda (&rest _) (response)))
-                ((symbol-function 'herdr-api-subscribe)
-                 (lambda (&rest _) nil))
-                ((symbol-function 'herdr-api-request-async)
-                 (lambda (_method _params on-success _on-error)
-                   (setq receive on-success)
-                   'request)))
-        (unwind-protect
-            (progn
-              (herdr-session-start)
-              (should (= announcements 1))
-              (setq title "second task")
-              (dotimes (_ 20)
-                (unless receive (accept-process-output nil 0.01)))
-              (should receive)
-              (funcall receive (response) 'request)
-              (should (= announcements 2))
-              (should (equal
-                       (herdr-session-agent-title
-                        (herdr-session-agent "w1:p1"))
-                       "second task"))
-              (herdr-session-refresh)
-              (should (= announcements 2)))
-          (herdr-session-stop))))))
+      (let ((herdr-backend 'herdr))
+        (cl-letf (((symbol-function 'herdr-api-request)
+                   (lambda (&rest _) (response)))
+                  ((symbol-function 'herdr-api-subscribe)
+                   (lambda (&rest _) nil))
+                  ((symbol-function 'herdr-api-request-async)
+                   (lambda (_method _params on-success _on-error)
+                     (setq receive on-success)
+                     'request)))
+          (unwind-protect
+              (progn
+                (herdr-session-start)
+                (should (= announcements 1))
+                (setq title "second task")
+                (dotimes (_ 20)
+                  (unless receive (accept-process-output nil 0.01)))
+                (should receive)
+                (funcall receive (response) 'request)
+                (should (= announcements 2))
+                (should (equal
+                         (herdr-session-agent-title
+                          (herdr-session-agent "w1:p1"))
+                         "second task"))
+                (herdr-session-refresh)
+                (should (= announcements 2)))
+            (herdr-session-stop)))))))
 
 (ert-deftest herdr-session--note-event:defers-and-coalesces ()
   "A burst of events costs one refresh, and none from the filter.
@@ -499,7 +500,8 @@ where quitting is inhibited."
 
 (ert-deftest herdr-session--refresh-quietly:coalesces-pending-requests ()
   "Refreshes during one request must produce one trailing request."
-  (let ((herdr-session--refresh-process nil)
+  (let ((herdr-backend 'herdr)
+        (herdr-session--refresh-process nil)
         (herdr-session--refresh-pending nil)
         (herdr-session--refresh-generation 0)
         (herdr-session--snapshot nil)
@@ -529,7 +531,8 @@ where quitting is inhibited."
 
 (ert-deftest herdr-session--refresh-failed:starts-a-pending-refresh ()
   "A failed request must start one refresh that became due during it."
-  (let ((herdr-session--refresh-process nil)
+  (let ((herdr-backend 'herdr)
+        (herdr-session--refresh-process nil)
         (herdr-session--refresh-pending nil)
         (herdr-session--refresh-generation 0)
         (requests 0)
@@ -548,7 +551,8 @@ where quitting is inhibited."
 
 (ert-deftest herdr-session-refresh:supersedes-an-automatic-request ()
   "Automatic results must not replace a concurrent explicit refresh."
-  (let ((herdr-session--refresh-process nil)
+  (let ((herdr-backend 'herdr)
+        (herdr-session--refresh-process nil)
         (herdr-session--refresh-pending nil)
         (herdr-session--refresh-generation 0)
         (herdr-session--snapshot nil)
@@ -586,7 +590,8 @@ where quitting is inhibited."
 
 (ert-deftest herdr-session-refresh:cancels-concurrent-work-after-an-error ()
   "A failed explicit refresh must cancel automatic work started during it."
-  (let ((herdr-session--refresh-process nil)
+  (let ((herdr-backend 'herdr)
+        (herdr-session--refresh-process nil)
         (herdr-session--refresh-pending nil)
         (herdr-session--refresh-generation 0)
         canceled)
@@ -608,7 +613,8 @@ where quitting is inhibited."
 
 (ert-deftest herdr-session--receive-refresh:retries-after-install-error ()
   "An installation error must not discard a pending trailing refresh."
-  (let ((herdr-session--refresh-process 'request-1)
+  (let ((herdr-backend 'herdr)
+        (herdr-session--refresh-process 'request-1)
         (herdr-session--refresh-pending t)
         (herdr-session--refresh-generation 0)
         (requests 0))
@@ -627,7 +633,8 @@ where quitting is inhibited."
 
 (ert-deftest herdr-session--receive-refresh:honors-stop-from-a-hook ()
   "Stopping from a change hook must suppress a trailing refresh."
-  (let ((herdr-session--refresh-process 'request-1)
+  (let ((herdr-backend 'herdr)
+        (herdr-session--refresh-process 'request-1)
         (herdr-session--refresh-pending t)
         (herdr-session--refresh-generation 0)
         (herdr-session--snapshot nil)
@@ -672,7 +679,8 @@ where quitting is inhibited."
   "A snapshot that draws the same must not make the panels redraw.
 An agent's pane reports an event several times a second, and almost
 none of them change anything a panel shows."
-  (let* ((herdr-session--snapshot nil)
+  (let* ((herdr-backend 'herdr)
+         (herdr-session--snapshot nil)
          (herdr-session--fingerprint nil)
          (announcements 0)
          (status "idle")
@@ -719,7 +727,8 @@ none of them change anything a panel shows."
   "A poll runs alongside the events, because some changes have none.
 A shell changing directory renames its workspace and reports nothing,
 so a client listening only to events never learns."
-  (let ((herdr-session--poll-timer nil)
+  (let ((herdr-backend 'herdr)
+        (herdr-session--poll-timer nil)
         (herdr-session--subscription nil)
         (herdr-session-poll-interval 0.05)
         (refreshes 0))
@@ -742,7 +751,8 @@ so a client listening only to events never learns."
 
 (ert-deftest herdr-session-start:honours-a-disabled-poll ()
   "Polling can be turned off for a session that only wants events."
-  (let ((herdr-session--poll-timer nil)
+  (let ((herdr-backend 'herdr)
+        (herdr-session--poll-timer nil)
         (herdr-session--subscription nil)
         (herdr-session-poll-interval nil))
     (cl-letf (((symbol-function 'herdr-session-refresh) #'ignore)

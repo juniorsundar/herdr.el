@@ -48,11 +48,26 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'json)
 (require 'seq)
 (require 'subr-x)
 
 (require 'herdr-api)
+
+(declare-function herdr-term--maybe-resize "herdr-term" (rows cols))
+(declare-function herdr-term--note-closed "herdr-term" (object))
+(declare-function herdr-term--paint "herdr-term" (bytes))
+(declare-function herdr-term--sentinel "herdr-term" (process event))
+(declare-function herdr-term--update-mode-line "herdr-term" ())
+
+(defvar herdr-term--close-reason)
+(defvar herdr-term--cols)
+(defvar herdr-term--last-seq)
+(defvar herdr-term--pane)
+(defvar herdr-term--process)
+(defvar herdr-term--rows)
+(defvar herdr-term--writable)
 
 ;;; Options
 
@@ -135,11 +150,15 @@ otherwise."
 
 (defun herdr-hc-backend-p ()
   "Return non-nil when this back end is the one in use.
-See `herdr-backend'."
+See `herdr-backend'.  Under `auto', an explicit `herdr-api-socket' or
+HERDR_SOCKET_PATH selects the multiplexer back end; otherwise `hc' is
+used when its socket exists."
   (pcase herdr-backend
     ('hc t)
     ('herdr nil)
-    (_ (herdr-hc-available-p))))
+    (_ (and (null herdr-api-socket)
+            (null (herdr-hc--getenv "HERDR_SOCKET_PATH"))
+            (herdr-hc-available-p)))))
 
 ;;; Transport
 
@@ -325,41 +344,67 @@ condition and process.  Return PROCESS."
 
 ;;; herdr-app Layout
 
+(defun herdr-hc--app-exchange (payload timeout)
+  "Send PAYLOAD line to the herdr-app socket and return its parsed reply.
+Wait up to TIMEOUT seconds.  Signal `herdr-api-unavailable' when the
+app is unreachable or does not answer, and `herdr-api-error' when the
+reply is not JSON."
+  (let ((socket (herdr-hc-app-socket-path)))
+    (unless (file-exists-p socket)
+      (signal 'herdr-api-unavailable
+              (list (format "No herdr-app socket at %s; is Herdr running?"
+                            socket))))
+    (let* ((pending "")
+           (closed nil)
+           (process
+            (condition-case err
+                (make-network-process
+                 :name "herdr-hc-app"
+                 :family 'local
+                 :service socket
+                 :coding 'utf-8-unix
+                 :noquery t
+                 :buffer nil
+                 :filter (lambda (_process chunk)
+                           (setq pending (concat pending chunk)))
+                 :sentinel (lambda (_process _event)
+                             (setq closed t)))
+              (error
+               (signal 'herdr-api-unavailable
+                       (list (format "Cannot reach herdr-app at %s: %s"
+                                     socket (error-message-string err))))))))
+      (unwind-protect
+          (progn
+            (process-send-string process (concat payload "\n"))
+            (let ((deadline (+ (float-time) timeout)))
+              (while (and (not (string-match-p "\n" pending))
+                          (not closed)
+                          (< (float-time) deadline))
+                (accept-process-output process 0.05)))
+            (cond
+             ((string-match "\n" pending)
+              (let ((reply (herdr-hc--parse
+                            (substring pending 0 (match-beginning 0)))))
+                (unless (hash-table-p reply)
+                  (signal 'herdr-api-error
+                          (list "herdr-app answered with invalid JSON")))
+                reply))
+             (closed
+              (signal 'herdr-api-unavailable
+                      (list "herdr-app closed the connection without replying")))
+             (t
+              (signal 'herdr-api-unavailable
+                      (list (format "herdr-app did not answer within %s seconds"
+                                    timeout))))))
+        (delete-process process)))))
+
 (defun herdr-hc--app-request (payload)
   "Send PAYLOAD line to the herdr-app socket and return its parsed reply.
-Return nil when no app answers."
-  (let ((socket (herdr-hc-app-socket-path)))
-    (when (file-exists-p socket)
-      (condition-case nil
-          (let* ((pending "")
-                 (closed nil)
-                 (process (make-network-process
-                           :name "herdr-hc-app"
-                           :family 'local
-                           :service socket
-                           :coding 'utf-8-unix
-                           :noquery t
-                           :buffer nil
-                           :filter (lambda (_process chunk)
-                                     (setq pending (concat pending chunk)))
-                           :sentinel (lambda (_process _event)
-                                       (setq closed t)))))
-            (unwind-protect
-                (progn
-                  (process-send-string process (concat payload "\n"))
-                  (let ((deadline (+ (float-time) herdr-hc-app-timeout)))
-                    (while (and (not (string-match-p "\n" pending))
-                                (not closed)
-                                (< (float-time) deadline))
-                      (accept-process-output process 0.05))
-                    (when (string-match "\n" pending)
-                      (let ((reply (herdr-hc--parse
-                                    (substring pending 0 (match-beginning 0)))))
-                        (and (hash-table-p reply)
-                             (not (gethash "error" reply))
-                             reply)))))
-              (delete-process process)))
-        (error nil)))))
+Return nil when no app answers or the reply is an error."
+  (condition-case nil
+      (let ((reply (herdr-hc--app-exchange payload herdr-hc-app-timeout)))
+        (and (not (gethash "error" reply)) reply))
+    (herdr-api-error nil)))
 
 (defun herdr-hc-app-ls ()
   "Return the herdr-app layout reply, or nil when the app is not running."
@@ -368,6 +413,112 @@ Return nil when no app answers."
 (defun herdr-hc-app-status ()
   "Return the herdr-app status reply, or nil when the app is not running."
   (herdr-hc--app-request "{\"status\":null}"))
+
+(defun herdr-hc-app-do (command &optional args)
+  "Run COMMAND on the herdr-app socket with ARGS hash table.
+Return the parsed reply, or signal `herdr-api-rejected' on error."
+  (let ((request (make-hash-table :test #'equal)))
+    (puthash "do" command request)
+    (when args
+      (puthash "args" args request))
+    (let ((reply (herdr-hc--app-exchange (json-serialize request)
+                                         herdr-hc-timeout)))
+      (when-let* ((err (gethash "error" reply)))
+        (signal 'herdr-api-rejected
+                (list (format "%s: %s" command err))))
+      reply)))
+
+(defun herdr-hc--app-pane-id (terminal)
+  "Return the herdr-app pane identifier holding TERMINAL, or nil."
+  (when-let* ((layout (herdr-hc-app-ls)))
+    (catch 'found
+      (dolist (space (append (gethash "spaces" layout) nil))
+        (dolist (tab (append (gethash "tabs" space) nil))
+          (dolist (entry (append (gethash "terminals" tab) nil))
+            (when (equal (gethash "terminal" entry) terminal)
+              (throw 'found (gethash "pane" entry))))))
+      nil)))
+
+;;; Structural Actions
+
+(defun herdr-hc-panes ()
+  "Return every live pane node from a fresh herdr-core snapshot."
+  (gethash "panes" (herdr-hc-snapshot)))
+
+(defun herdr-hc-pane (pane-id)
+  "Return the fresh pane node for PANE-ID, or nil."
+  (seq-find (lambda (pane) (equal (gethash "pane_id" pane) pane-id))
+            (herdr-hc-panes)))
+
+(defun herdr-hc-tabs (workspace-id)
+  "Return every fresh tab node belonging to WORKSPACE-ID."
+  (seq-filter (lambda (tab)
+                (equal (gethash "workspace_id" tab) workspace-id))
+              (gethash "tabs" (herdr-hc-snapshot))))
+
+(defun herdr-hc-workspace-create (&optional directory)
+  "Create a space or terminal in DIRECTORY and return its terminal address.
+Uses `herdr-app' when its socket exists, leaving window focus where it
+is; otherwise starts a shell directly through herdr-core."
+  (if (file-exists-p (herdr-hc-app-socket-path))
+      (let ((args (make-hash-table :test #'equal)))
+        (puthash "focus" :false args)
+        (when directory
+          (puthash "folder" directory args))
+        (gethash "terminal" (herdr-hc-app-do "space.new" args)))
+    (let ((params (make-hash-table :test #'equal)))
+      (when directory
+        (puthash "cwd" directory params))
+      (gethash "address" (herdr-hc-request "terminal.run" params)))))
+
+(defun herdr-hc-pane-split (pane direction)
+  "Split PANE in DIRECTION (\"right\" or \"down\") and return the new address."
+  (if-let* ((app-pane (herdr-hc--app-pane-id pane)))
+      (let ((args (make-hash-table :test #'equal)))
+        (puthash "direction" direction args)
+        (puthash "pane" app-pane args)
+        (gethash "terminal" (herdr-hc-app-do "pane.split" args)))
+    (let* ((info (ignore-errors
+                   (let ((p (make-hash-table :test #'equal)))
+                     (puthash "terminal" pane p)
+                     (herdr-hc-request "terminal.get" p))))
+           (params (make-hash-table :test #'equal)))
+      (when-let* ((cwd (and (hash-table-p info) (gethash "cwd" info))))
+        (puthash "cwd" cwd params))
+      (gethash "address" (herdr-hc-request "terminal.run" params)))))
+
+(defun herdr-hc-pane-close (pane)
+  "Close PANE and end its program."
+  (if-let* ((app-pane (herdr-hc--app-pane-id pane)))
+      (let ((args (make-hash-table :test #'equal)))
+        (puthash "pane" app-pane args)
+        (herdr-hc-app-do "pane.close" args))
+    (let ((params (make-hash-table :test #'equal)))
+      (puthash "terminal" pane params)
+      (herdr-hc-request "terminal.kill" params))))
+
+(defun herdr-hc-tab-create (workspace-id &optional label)
+  "Create a tab in WORKSPACE-ID, optionally named LABEL, returning its address."
+  (let ((args (make-hash-table :test #'equal)))
+    (puthash "space" workspace-id args)
+    (puthash "focus" :false args)
+    (when label
+      (puthash "name" label args))
+    (gethash "terminal" (herdr-hc-app-do "tab.new" args))))
+
+(defun herdr-hc-tab-close (tab-id)
+  "Close TAB-ID and end every terminal in it."
+  (let ((args (make-hash-table :test #'equal)))
+    (puthash "id" tab-id args)
+    (puthash "confirmed" t args)
+    (herdr-hc-app-do "tab.close" args)))
+
+(defun herdr-hc-tab-rename (tab-id label)
+  "Rename TAB-ID to LABEL."
+  (let ((args (make-hash-table :test #'equal)))
+    (puthash "id" tab-id args)
+    (puthash "name" label args)
+    (herdr-hc-app-do "tab.rename" args)))
 
 ;;; Snapshot
 
@@ -378,7 +529,9 @@ Return nil when no app answers."
     (gethash "state" status)))
 
 (defun herdr-hc--agent-kind (terminal app-entry)
-  "Return the kind of agent running in TERMINAL, or nil."
+  "Return the kind of agent running in TERMINAL, or nil.
+APP-ENTRY is its layout entry from herdr-app, used when TERMINAL has
+no status object."
   (or (when-let* ((status (gethash "status" terminal))
                   ((hash-table-p status)))
         (gethash "app" status))
@@ -465,10 +618,9 @@ tabs.  PANES are all its pane nodes."
     (puthash "active_tab_id" active-tab node)
     (puthash "tab_count" tab-count node)
     (puthash "cwd"
-             (or (seq-some (lambda (pane)
-                             (gethash "cwd" pane))
-                           panes)
-                 (gethash "folder" nil))
+             (seq-some (lambda (pane)
+                         (gethash "cwd" pane))
+                       panes)
              node)
     (puthash "agent_status"
              (herdr-hc--status-max (mapcar (lambda (pane)
@@ -573,7 +725,7 @@ The label has the shape \"NAME / N\"; either part may be nil."
     (and (hash-table-p labels) (gethash key labels))))
 
 (defun herdr-hc--build-from-labels (terminals _layout)
-  "Return (WORKSPACES TABS PANES AGENTS) built from TERMINAL labels.
+  "Return (WORKSPACES TABS PANES AGENTS) built from TERMINALS' labels.
 Used when herdr-app is not running and for terminals it did not place."
   (let ((workspaces (make-hash-table :test #'equal))
         (tabs (make-hash-table :test #'equal))
@@ -795,9 +947,279 @@ Each has the keys `herdr-machines--profiles' reads from the herdr CLI:
          profile))
      (append (and result (gethash "machines" result)) nil))))
 
+;;; Framed Terminal Stream
+
+;; A terminal buffer mirrors a herdr-core terminal over one framed
+;; connection of its own.  The wire format is a 9-byte header (channel
+;; u32le, kind u8, length u32le) and a payload.  The connection starts
+;; in line mode: a `hello' with framed: true swaps it to frames after
+;; its reply line, and `terminal.attach' on channel 0 then names the
+;; channel the terminal's bytes arrive on.
+
+(defconst herdr-hc-wire-data 0
+  "Frame kind carrying bytes.
+JSON on channel 0, terminal bytes on an attach channel.")
+(defconst herdr-hc-wire-credit 1
+  "Frame kind acknowledging bytes consumed, as a u32 little-endian count.")
+(defconst herdr-hc-wire-close 2
+  "Frame kind ending a channel, payload a JSON reason.")
+(defconst herdr-hc-wire-resize 3
+  "Frame kind carrying a size as u16 little-endian columns and rows.")
+(defconst herdr-hc-wire-size-control 7
+  "Frame kind carrying the core's size and flags.")
+
+(defun herdr-hc--u16-le (value)
+  "Return VALUE encoded as two little-endian bytes."
+  (unibyte-string (logand value #xff) (logand (ash value -8) #xff)))
+
+(defun herdr-hc--u32-le (value)
+  "Return VALUE encoded as four little-endian bytes."
+  (unibyte-string (logand value #xff)
+                  (logand (ash value -8) #xff)
+                  (logand (ash value -16) #xff)
+                  (logand (ash value -24) #xff)))
+
+(defun herdr-hc--u16-at (string index)
+  "Return the little-endian 16-bit number at INDEX in STRING."
+  (+ (aref string index) (ash (aref string (+ index 1)) 8)))
+
+(defun herdr-hc--u32-at (string index)
+  "Return the little-endian 32-bit number at INDEX in STRING."
+  (+ (aref string index)
+     (ash (aref string (+ index 1)) 8)
+     (ash (aref string (+ index 2)) 16)
+     (ash (aref string (+ index 3)) 24)))
+
+(defun herdr-hc--frame (channel kind payload)
+  "Return a framed message on CHANNEL of KIND carrying PAYLOAD."
+  (let* ((payload (if (multibyte-string-p payload)
+                      (encode-coding-string payload 'utf-8)
+                    payload))
+         (length (length payload)))
+    (concat (herdr-hc--u32-le channel)
+            (unibyte-string kind)
+            (herdr-hc--u32-le length)
+            payload)))
+
+(defun herdr-hc--send-frame (process channel kind payload)
+  "Send a frame to herdr-core over PROCESS on CHANNEL of KIND with PAYLOAD."
+  (when (and (integerp channel) (process-live-p process))
+    (process-send-string process (herdr-hc--frame channel kind payload))))
+
+(defun herdr-hc-term-start-stream (buffer)
+  "Connect BUFFER to its herdr-core terminal and attach a viewer.
+BUFFER is a terminal buffer whose `herdr-term--pane' names the
+terminal.  Return the process, which is stored in `herdr-term--process'."
+  (with-current-buffer buffer
+    (let* ((socket (herdr-hc-socket-path))
+           (process
+            (condition-case err
+                (make-network-process
+                 :name (format "herdr-term:%s" herdr-term--pane)
+                 :family 'local
+                 :service socket
+                 :coding 'binary
+                 :noquery t
+                 :buffer nil)
+              (error
+               (signal 'herdr-api-unavailable
+                       (list (format "Cannot reach herdr-core at %s: %s"
+                                     socket (error-message-string err))))))))
+      (process-put process 'herdr-term-buffer buffer)
+      (process-put process 'herdr-hc-term t)
+      (process-put process 'herdr-hc-term-phase 'hello)
+      (process-put process 'herdr-hc-term-pending "")
+      (process-put process 'herdr-hc-term-channel nil)
+      (process-put process 'herdr-hc-term-queued nil)
+      (process-put process 'herdr-hc-term-id "emacs-attach")
+      (set-process-filter process #'herdr-hc-term-filter)
+      (set-process-sentinel process #'herdr-term--sentinel)
+      (setq herdr-term--process process)
+      (let ((hello (make-hash-table :test #'equal))
+            (params (make-hash-table :test #'equal)))
+        (puthash "framed" t params)
+        (puthash "jsonrpc" "2.0" hello)
+        (puthash "id" "emacs-hello" hello)
+        (puthash "method" "hello" hello)
+        (puthash "params" params hello)
+        (process-send-string process (concat (json-serialize hello) "\n")))
+      (herdr-term--update-mode-line)
+      process)))
+
+(defun herdr-hc-term-attach-request (process)
+  "Send the `terminal.attach' request for PROCESS's terminal buffer."
+  (with-current-buffer (process-get process 'herdr-term-buffer)
+    (let ((params (make-hash-table :test #'equal))
+          (display (make-hash-table :test #'equal))
+          (request (make-hash-table :test #'equal)))
+      ;; `json-serialize' writes plain nil as {}, so JSON null is `:null'
+      ;; and JSON false is `:false'.
+      (puthash "fg" :null display)
+      (puthash "bg" :null display)
+      (puthash "cursor" :null display)
+      (puthash "cell" :null display)
+      (puthash "terminal" herdr-term--pane params)
+      (puthash "cols" (max 1 (or herdr-term--cols 80)) params)
+      (puthash "rows" (max 1 (or herdr-term--rows 24)) params)
+      (puthash "observe" (if herdr-term--writable :false t) params)
+      (puthash "resize_notifications" (if herdr-term--writable :false t) params)
+      (puthash "history" 0 params)
+      (puthash "size_control" (if herdr-term--writable t :false) params)
+      (puthash "display" display params)
+      (puthash "jsonrpc" "2.0" request)
+      (puthash "id" (process-get process 'herdr-hc-term-id) request)
+      (puthash "method" "terminal.attach" request)
+      (puthash "params" params request)
+      (herdr-hc--send-frame process 0 herdr-hc-wire-data
+                            (concat (json-serialize request) "\n")))))
+
+(defun herdr-hc-term-filter (process chunk)
+  "Parse framed CHUNK from PROCESS and dispatch each frame."
+  (let ((buffer (process-get process 'herdr-term-buffer)))
+    (when (buffer-live-p buffer)
+      (let ((pending (concat (process-get process 'herdr-hc-term-pending) chunk)))
+        (if (eq (process-get process 'herdr-hc-term-phase) 'hello)
+            (when (string-match "\n" pending)
+              (let ((rest (substring pending (match-end 0))))
+                (process-put process 'herdr-hc-term-phase 'framed)
+                (herdr-hc-term-attach-request process)
+                (process-put process 'herdr-hc-term-pending "")
+                (when (> (length rest) 0)
+                  (herdr-hc-term-filter process rest))))
+          (process-put process 'herdr-hc-term-pending
+                       (herdr-hc-term--consume-frames process buffer pending)))))))
+
+(defun herdr-hc-term--consume-frames (process buffer pending)
+  "Consume complete frames at the front of PENDING for PROCESS.
+BUFFER is PROCESS's terminal buffer.  Return the unconsumed tail."
+  (let ((more t))
+    (while (and more (>= (length pending) 9)
+                (process-live-p process) (buffer-live-p buffer))
+      (let* ((channel (herdr-hc--u32-at pending 0))
+             (kind (aref pending 4))
+             (length (herdr-hc--u32-at pending 5))
+             (total (+ 9 length)))
+        (if (< (length pending) total)
+            (setq more nil)
+          (let ((payload (substring pending 9 total)))
+            (setq pending (substring pending total))
+            (herdr-hc-term--dispatch process buffer channel kind payload))))))
+  pending)
+
+(defun herdr-hc-term--dispatch (process buffer channel kind payload)
+  "Apply one framed message on CHANNEL of KIND with PAYLOAD.
+PROCESS is the framed connection for terminal BUFFER."
+  (cond
+   ((zerop channel)
+    (when (eql kind herdr-hc-wire-data)
+      (dolist (line (split-string (decode-coding-string payload 'utf-8)
+                                  "\n" t))
+        (let ((message (herdr-hc--parse line)))
+          (when (hash-table-p message)
+            (cond
+             ((gethash "error" message)
+              (herdr-hc-term--attach-failed
+               process buffer (gethash "error" message)))
+             ((equal (gethash "id" message)
+                     (process-get process 'herdr-hc-term-id))
+              (let ((result (gethash "result" message)))
+                (when (and (hash-table-p result)
+                           (gethash "channel" result))
+                  (let ((attached (gethash "channel" result))
+                        (terminal (gethash "terminal" result))
+                        (queued (nreverse
+                                 (process-get process 'herdr-hc-term-queued))))
+                    (process-put process 'herdr-hc-term-channel attached)
+                    (process-put process 'herdr-hc-term-queued nil)
+                    (when (hash-table-p terminal)
+                      (with-current-buffer buffer
+                        (herdr-term--maybe-resize
+                         (gethash "rows" terminal)
+                         (gethash "cols" terminal))))
+                    (dolist (command queued)
+                      (herdr-hc-term-send-command process command))))))))))))
+   ((eql channel (process-get process 'herdr-hc-term-channel))
+    (with-current-buffer buffer
+      (pcase kind
+        (0                                  ; DATA
+         (unless herdr-term--last-seq
+           (setq herdr-term--last-seq 0))
+         (setq herdr-term--last-seq (1+ herdr-term--last-seq))
+         (herdr-term--paint payload)
+         (herdr-term--update-mode-line)
+         (herdr-hc--send-frame process channel herdr-hc-wire-credit
+                               (herdr-hc--u32-le (length payload))))
+        ((or 3 7)                           ; RESIZE / SIZE_CONTROL
+         (when (>= (length payload) 4)
+           (let ((cols (herdr-hc--u16-at payload 0))
+                 (rows (herdr-hc--u16-at payload 2)))
+             (herdr-term--maybe-resize rows cols))))
+        (2                                  ; CLOSE
+         (let* ((text (decode-coding-string payload 'utf-8))
+                (parsed (herdr-hc--parse text))
+                (raw-reason (or (and (hash-table-p parsed)
+                                     (gethash "reason" parsed))
+                                (and (not (string-empty-p (string-trim text)))
+                                     (string-trim text))
+                                "ended"))
+                (finished (and (hash-table-p parsed)
+                               (or (gethash "finished_ms" parsed)
+                                   (member raw-reason '("exited" "killed")))))
+                (reason (if finished
+                            (format "terminal %s exited" herdr-term--pane)
+                          raw-reason))
+                (object (make-hash-table :test #'equal)))
+           (puthash "reason" reason object)
+           (herdr-term--note-closed object)
+           (set-process-sentinel process #'herdr-term--sentinel)
+           (delete-process process))))))))
+
+(defun herdr-hc-term--attach-failed (process buffer error)
+  "Report the attach ERROR for PROCESS's terminal BUFFER.
+The buffer is left to its sentinel, which reconnects a transient
+failure and ends the buffer for a terminal that has gone.  ERROR is the
+JSON-RPC error object."
+  (let* ((data (gethash "data" error))
+         (kind (and (hash-table-p data) (gethash "kind" data)))
+         (pane (buffer-local-value 'herdr-term--pane buffer))
+         (detail (pcase kind
+                   ("finished" (format "%s exited" pane))
+                   ("not_found" (format "terminal %s not found" pane))
+                   (_ (or (gethash "message" error) "attach failed")))))
+    (with-current-buffer buffer
+      (setq herdr-term--close-reason detail))
+    (delete-process process)))
+
+(defun herdr-hc-term-send-command (process command)
+  "Send COMMAND, a plist, over PROCESS's framed attach channel.
+COMMAND is in the vocabulary `herdr-term--send-command' uses: input
+bytes, a resize, or a scroll this core does not offer to a viewer.
+Commands arriving before the attach reply are queued and sent once the
+channel opens."
+  (let ((channel (process-get process 'herdr-hc-term-channel)))
+    (if (not (integerp channel))
+        (process-put process 'herdr-hc-term-queued
+                     (cons command
+                           (process-get process 'herdr-hc-term-queued)))
+      (pcase (plist-get command :type)
+        ("terminal.input"
+         (let* ((encoded (plist-get command :bytes))
+                (bytes (base64-decode-string encoded))
+                (unibyte (if (multibyte-string-p bytes)
+                             (encode-coding-string bytes 'utf-8)
+                           bytes)))
+           (herdr-hc--send-frame process channel herdr-hc-wire-data unibyte)))
+        ("terminal.resize"
+         (herdr-hc--send-frame
+          process channel herdr-hc-wire-resize
+          (concat (herdr-hc--u16-le (max 1 (plist-get command :cols)))
+                  (herdr-hc--u16-le (max 1 (plist-get command :rows))))))
+        (_ nil)))))
+
 ;;; _
 (provide 'herdr-hc)
 ;; Local Variables:
 ;; indent-tabs-mode: nil
 ;; End:
 ;;; herdr-hc.el ends here
+
